@@ -1,7 +1,10 @@
 // How long each step of a Superuse call takes, with no model involved.
 //
-//   node bench/latency.ts [--n 20] [--label main] [scenario ...]   writes bench/out/latency-<time>.json
-//   node bench/latency.ts --diff before.json after.json            prints a before/after table, runs nothing
+//   node bench/latency.ts [--n 20] [--label main] [--into file.json] [scenario ...]
+//   node bench/latency.ts --diff before.json after.json    prints a before/after table, runs nothing
+//
+// Writes bench/out/latency-<time>-<label>.json. With --into, this run's scenarios are added to
+// that artifact instead, so a long set can run a few scenarios at a time on a shared desktop.
 //
 // Every scenario is one `js` tool call through the real plugin server (plugin/server/run.sh) and
 // driver, on fixture windows this script opens and closes: TestPad and MenuPad from bench/apps.
@@ -308,13 +311,13 @@ async function runScenario(c: McpClient, trace: Trace, s: Scenario, n: number): 
 
 type Artifact = {
   label: string;
-  when: string;
   driver: { path: string; bytes: number; mtime: string };
   n: number;
   /** How many windows the desktop had: the window list's cost grows with it. */
   desktop_windows: number;
   results: Record<string, Result>;
-  disturbance: Disturbance;
+  /** One entry per invocation that wrote into this artifact. */
+  runs: Array<{ when: string; scenarios: string[]; disturbance: Disturbance }>;
 };
 
 const cell = (x: number) => (Number.isFinite(x) ? x.toFixed(0) : "n/a").padStart(8);
@@ -353,6 +356,7 @@ if (args[0] === "--diff") {
 } else {
   const n = Number(option("--n") ?? 20);
   const label = option("--label") ?? "run";
+  const into = option("--into");
   const names = args.length ? args : ["cold_start", ...Object.keys(SCENARIOS)];
   for (const name of names) if (name !== "cold_start" && !SCENARIOS[name]) throw new Error(`unknown scenario ${name}; scenarios: cold_start, ${Object.keys(SCENARIOS).join(", ")}`);
 
@@ -382,16 +386,20 @@ await mp.state();`);
   }
 
   const exe = statSync(DRIVER);
+  const out = into ?? path.join(REPO, "bench", "out", `latency-${timestamp()}-${label}.json`);
+  const earlier = existsSync(out) ? (JSON.parse(readFileSync(out, "utf8")) as Artifact) : undefined;
+  const run = { when: new Date().toISOString(), scenarios: names, disturbance: sampler.summary() };
   const artifact: Artifact = {
-    label, when: new Date().toISOString(),
+    label,
     driver: { path: DRIVER, bytes: exe.size, mtime: exe.mtime.toISOString() },
-    n, desktop_windows: desktopWindows, results, disturbance: sampler.summary(),
+    n, desktop_windows: desktopWindows,
+    results: { ...earlier?.results, ...results },
+    runs: [...(earlier?.runs ?? []), run],
   };
-  const out = path.join(REPO, "bench", "out", `latency-${timestamp()}-${label}.json`);
   mkdirSync(path.dirname(out), { recursive: true });
   writeFileSync(out, JSON.stringify(artifact, null, 2));
   printTable(artifact);
-  console.log("disturbance:", JSON.stringify(artifact.disturbance));
+  console.log("disturbance:", JSON.stringify(run.disturbance));
   console.log("written:", out);
   process.exitCode = Object.values(results).some((r) => r.errors) ? 1 : 0;
 }

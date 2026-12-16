@@ -63,10 +63,14 @@ function stateOpts(x: unknown): StateOpts {
   return { query: optStr(x.query, "state query"), max: optNum(x.max, "state max"), diff: flag(x, "diff"), screenshot: flag(x, "screenshot") };
 }
 
-/** A page element ref from p.read(), like "p3:12". */
-function ref(x: unknown, what: string): string {
-  if (typeof x === "string" && /^p\d+:\d+$/.test(x)) return x;
-  throw new Error(`${what}: expected an element ref from p.read() like "p3:12", got ${JSON.stringify(x)}`);
+const isRef = (x: unknown): x is string => typeof x === "string" && /^p\d+:\d+$/.test(x);
+
+/** A page element ref from p.read() or p.find(), like "p3:12". null passes through to the page
+ *  method, which knows whether a find() just came back empty and says so (Page.need). */
+function ref(x: unknown, what: string): string | null {
+  if (x == null) return null;
+  if (isRef(x)) return x;
+  throw new Error(`${what}: expected an element ref from p.read() or p.find() like "p3:12", got ${JSON.stringify(x)}`);
 }
 
 function webUrl(x: unknown, what: string): string {
@@ -94,7 +98,7 @@ function windowQuery(x: unknown): WindowQuery {
 const HINTS: Array<[RegExp, string]> = [
   [/window_target_mismatch|window_target_not_found/, "This window closed or changed. Bind it again with desktop.window(...) and read state() before acting."],
   [/target_not_at_point/, "Another window covers that point, so nothing was sent. Act by element number instead, or ask the user to uncover the window."],
-  [/background_unavailable[\s\S]*Chrome_WidgetWin|Chrome_WidgetWin[\s\S]*background_unavailable|Background delivery is not available for target window class 'Chrome_WidgetWin/, "This is a browser window. For the web page, use `const p = await w.page()`: p.type() and p.key() work in the background. setValue()/select() also work on page fields."],
+  [/background_unavailable[\s\S]*Chrome_WidgetWin|Chrome_WidgetWin[\s\S]*background_unavailable|Background delivery is not available for target window class 'Chrome_WidgetWin/, "This is a Chromium window: a browser, or an app built on one. In a browser, do everything inside the tab through `const p = await w.page()`: p.find(), p.click(ref), p.type() and p.key() run in the background, and p.go(url) or p.newTab(url) opens a URL without the address bar. For the browser's own buttons and shortcuts, or in an app, use setValue()/select() on fields, or retry this one action with {foreground: true}."],
   [/background_unavailable|delivery_mode:"foreground"/, "setValue()/select() work in the background for text boxes and combo boxes. Otherwise retry this one action with {foreground: true}, which briefly takes focus and the real cursor (the user may be asked first)."],
 ];
 
@@ -105,14 +109,27 @@ function fail(r: DriverResult, what: string): never {
   throw new Error(`${what} failed: ${msg}`);
 }
 
+/** Read refusals that pass by themselves. A tab that is still loading has no document, so the driver
+ *  can't prove which site it is reading: the first read after newTab(), go() or a click that
+ *  navigates is refused. A read racing a re-render can lose its frame. */
+const LOADING = /live top-level browser (origin|document)|frameId is not found/i;
+const LOADING_WAIT_MS = 5_000;
+
+/** A browser read or action the driver refused, with its code, e.g. "browser_ref_stale". */
+class BrowserRefusal extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) { super(message); this.code = code; }
+}
+
 /** Browser reads refuse with {status: "refused", refusal: {code, message}}; browser actions with the
  *  action envelope {effect: "refused", error: {code, hint}}. */
 function browserFail(r: DriverResult, what: string): never {
   const code = r.data.refusal?.code ?? r.data.error?.code ?? "";
   let msg = r.data.refusal?.message ?? r.data.error?.hint ?? r.text.slice(0, 400);
-  if (/stale/.test(code)) msg += "\nHint: refs belong to the latest p.read() of this tab; read again and use the new refs.";
+  if (/stale/.test(code)) msg += "\nHint: the page changed under this ref; read it again and use the refs it shows.";
+  if (LOADING.test(msg)) msg += "\nHint: the tab has no page yet: it is still loading, or the URL didn't load. Wait with p.waitFor(\"text\"), or check the URL with p.tabs().";
   if (code === "browser_consent_required") msg += "\nHint: the browser didn't grant DevTools access; ask the user to allow it in the browser.";
-  throw new Error(`${what} failed (${code || "error"}): ${msg}`);
+  throw new BrowserRefusal(code, `${what} failed (${code || "error"}): ${msg}`);
 }
 
 function audit(entry: Record<string, unknown>) {
@@ -319,11 +336,12 @@ export class Desktop {
     const [a, b, c] = args.slice(1);
     switch (name) {
       case "read": return p.read(pageReadOpts(a));
+      case "find": return p.find(str(a, "find"), optStr(b, "find role"));
       case "click": return p.click(Array.isArray(a) ? point(a, "click") : ref(a, "click"));
       case "type": {
         // Documented as p.type(ref, text) like p.click(ref) and p.select(ref, option); w.type(text, N)
-        // habits put the text first, so accept that order too.
-        const [at, text] = typeof a === "string" && /^p\d+:\d+$/.test(a) ? [a, b] : [b, a];
+        // habits put the text first, so accept that order too. A null ref keeps its place either way.
+        const [at, text] = isRef(a) || (typeof b === "string" && !isRef(b)) ? [a, b] : [b, a];
         return p.type(ref(at, "type"), str(text, "type"), isObj(c) ? { replace: flag(c, "replace") } : {});
       }
       case "key": return p.key(str(a, "key"));
@@ -783,18 +801,43 @@ const KEY_NAMES: Record<string, string> = {
   home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown",
 };
 
+/** What a page ref named in the read that showed it. */
+type PageElement = { role: string; name: string };
+
+/** Every page ref this server has shown, with its element and the URL it was on. The driver
+ *  resolves only the refs of a tab's latest snapshot: each read(), find(), waitFor() and screenshot()
+ *  takes a new one, and binding the tab again starts with none. Models act on refs from earlier
+ *  reads and earlier js calls all the same, so Page.locate finds such a ref's element again from
+ *  this record. The oldest records are dropped first. */
+const SHOWN = new Map<string, PageElement & { url: string }>();
+const SHOWN_MAX = 20_000;
+
+function remember(ref: string, el: PageElement & { url: string }) {
+  SHOWN.delete(ref); // so the map stays ordered by when a ref was last shown
+  SHOWN.set(ref, el);
+  if (SHOWN.size <= SHOWN_MAX) return;
+  for (const oldest of SHOWN.keys()) { SHOWN.delete(oldest); break; }
+}
+
+const describe = (el: PageElement) => (el.name ? `${el.role} "${el.name}"` : el.role || "an unnamed element");
+
 class Page {
-  private refs = new Map<string, { role?: string; name?: string | null }>(); // from the latest read
+  private refs = new Map<string, PageElement>(); // the latest snapshot's refs: the ones the driver resolves
+  private whole = false; // did that snapshot list the whole page (no query, nothing cut off)?
+  private complete = true; // did it return everything it matched?
+  /** The find() that just came back empty, and the js call it ran in. */
+  private missed: { find: string; run: RunOutput } | null = null;
   private readonly d: Desktop;
   readonly win: Win;
   private readonly target: string;
   private readonly tab: string;
-  private readonly openedHere: boolean;
+  private readonly background: boolean; // not the tab showing in its window when it was bound
   private title: string;
   private url: string;
 
   constructor(d: Desktop, win: Win, target: string, tab: BrowserTab, openedHere: boolean) {
-    this.d = d; this.win = win; this.target = target; this.tab = tab.tab_id; this.openedHere = openedHere;
+    this.d = d; this.win = win; this.target = target; this.tab = tab.tab_id;
+    this.background = openedHere || tab.active === false;
     this.title = tab.title ?? ""; this.url = tab.url ?? "";
   }
 
@@ -812,23 +855,38 @@ class Page {
     return r;
   }
 
-  /** The page as an outline, then its actionable elements as refs like [p3:12]. */
-  async read(opts: { query?: string; screenshot?: boolean } = {}): Promise<string> {
-    const snap = () => this.d.browser.call("get_browser_state", {
+  /** One snapshot of this tab from the driver, which then resolves this snapshot's refs only.
+   *  While the tab is loading (LOADING) it reads again, until `until`. */
+  private async snap(opts: { query?: string; screenshot?: boolean } = {}, until = Date.now() + LOADING_WAIT_MS): Promise<DriverResult> {
+    this.missed = null;
+    const take = () => this.d.browser.call("get_browser_state", {
       target_id: this.target, tab_id: this.tab, snapshot_format: "semantic_v2", query: opts.query, include_screenshot: opts.screenshot || undefined,
     });
-    let r = await snap();
-    // A read racing a re-render can lose its frame ("Frame with the given frameId is not found").
-    if (r.data.status === "refused" && /frameId is not found/i.test(r.data.refusal?.message ?? "")) {
-      await sleep(300);
-      r = await snap();
+    let r = await take();
+    while (r.data.status === "refused" && LOADING.test(r.data.refusal?.message ?? "") && Date.now() < until) {
+      await sleep(250);
+      r = await take();
     }
     if (r.data.status === "refused" || r.isError) browserFail(r, "read");
-    this.d.out.images.push(...r.images);
-    const { page = {}, outline = "", refs = [], snapshot = {} } = r.data;
+    const { page = {}, refs = [], snapshot = {} } = r.data;
     this.title = page.title ?? this.title;
     this.url = page.url ?? this.url;
-    this.refs = new Map(refs.map((x) => [x.ref, { role: x.role, name: x.name }]));
+    this.refs = new Map(refs.filter((x) => x.actions?.length).map((x) => [x.ref, { role: x.role ?? "", name: x.name ?? "" }]));
+    this.complete = snapshot.complete !== false;
+    this.whole = this.complete && !opts.query;
+    for (const [ref, el] of this.refs) remember(ref, { ...el, url: this.url });
+    return r;
+  }
+
+  private listed(max: number) {
+    return [...this.refs].slice(0, max).map(([ref, el]) => `[${ref}] ${describe(el)}`).join(", ");
+  }
+
+  /** The page as an outline, then its actionable elements as refs like [p3:12]. */
+  async read(opts: { query?: string; screenshot?: boolean } = {}, until?: number): Promise<string> {
+    const r = await this.snap(opts, until);
+    this.d.out.images.push(...r.images);
+    const { outline = "", refs = [], snapshot = {} } = r.data;
     const actionable = refs.filter((x) => x.actions?.length);
     const more = snapshot.complete === false ? "; partial: pass {query} to narrow" : "";
     return [`page "${this.title}" ${this.url} (${actionable.length} actionable${more})`, outline,
@@ -836,13 +894,85 @@ class Page {
       ...actionable.map((x) => `[${x.ref}] ${x.role ?? ""}${x.name ? ` "${x.name}"` : ""} (${x.actions!.join(",")})`)].filter(Boolean).join("\n");
   }
 
-  async click(target: string | [number, number]) {
-    if (typeof target === "string") await this.act("browser_click", { ref: target });
-    else await this.act("browser_click", { x: target[0], y: target[1] });
+  /** The ref of the actionable element whose name matches `text` best, like w.find(): exact, then
+   *  prefix, then substring, then a role that contains it. null when nothing matches. `role` is a
+   *  page role like "button". */
+  async find(text: string, role?: string): Promise<string | null> {
+    const r = await this.snap({ query: text });
+    const want = text.toLowerCase(), wantRole = role?.toLowerCase();
+    let best: string | null = null, bestRank = 0;
+    for (const x of r.data.refs ?? []) {
+      const itsRole = (x.role ?? "").toLowerCase(), name = (x.name ?? "").toLowerCase();
+      if (!x.actions?.length || (wantRole && itsRole !== wantRole)) continue;
+      const rank = name === want ? 4 : name.startsWith(want) ? 3 : name.includes(want) ? 2 : itsRole.includes(want) ? 1 : 0;
+      if (rank > bestRank) { best = x.ref; bestRank = rank; }
+    }
+    if (best === null) {
+      // The driver falls back to elements that share a word with the query: the near misses.
+      const near = this.listed(5);
+      const find = `p.find(${JSON.stringify(text)}${role ? `, ${JSON.stringify(role)}` : ""}) found nothing on "${this.title}"`;
+      this.missed = { find: near ? `${find}. Closest: ${near}.` : `${find}. Read the page to see what it has.`, run: this.d.out };
+    }
+    return best;
   }
 
-  async type(at: string, text: string, opts: { replace?: boolean }) {
-    await this.act("browser_type", { ref: at, text, replace: opts.replace || undefined });
+  /** The ref an action was given. null is what a lookup that found nothing returns, so the error
+   *  names the find() that just came back empty in this js call, if one did. */
+  private need(at: string | null, what: string): string {
+    const missed = this.missed?.run === this.d.out ? this.missed.find : null;
+    this.missed = null;
+    if (at !== null) return at;
+    throw new Error(`${what}: no element to act on (got null). ${missed ?? "A lookup that finds nothing gives null: check for it before acting, or read the page to see what it has."}`);
+  }
+
+  /** The ref that names `at`'s element in this tab's latest snapshot. A ref of that snapshot is
+   *  returned as is. A ref from an earlier one (see SHOWN) is matched by role and name, in the
+   *  latest snapshot if that lists the whole page and has exactly one match, and otherwise in a new
+   *  snapshot of the elements with that name (`fresh` forces the new one). It resolves only while
+   *  the tab is at the URL the ref was shown on and exactly one element matches: anything else
+   *  could be another element, so it throws and names the refs the page has now. */
+  private async locate(at: string, what: string, fresh = false): Promise<string> {
+    if (!fresh && this.refs.has(at)) return at;
+    const was = SHOWN.get(at);
+    if (!was) throw new Error(`${what}: ${at} isn't a ref from a read since this server started. Read the page again and use the refs it shows.`);
+    const same = () => [...this.refs].filter(([, el]) => el.role === was.role && el.name === was.name).map(([ref]) => ref);
+    let hits = !fresh && this.whole && this.url === was.url ? same() : [];
+    if (hits.length !== 1) {
+      await this.snap({ query: was.name || was.role });
+      hits = same();
+    }
+    const it = `${at} (${describe(was)})`;
+    if (this.url !== was.url) throw new Error(`${what}: ${it} is from ${was.url}, and this tab is now at ${this.url}. Read the page again before acting.`);
+    if (hits.length === 1 && this.complete) return hits[0];
+    if (hits.length) throw new Error(`${what}: ${it} is from an earlier read, and ${this.complete ? hits.length : "many"} elements match it now: ${hits.slice(0, 8).join(", ")}. Use one of these refs, or read the page to tell them apart.`);
+    const near = this.listed(5);
+    throw new Error(`${what}: ${it} is no longer on the page "${this.title}". ${near ? `Closest now: ${near}.` : "Read the page to see what it has now."}`);
+  }
+
+  /** Run a browser action on the element `at` names. The driver refuses a ref whose node has left
+   *  the page (a re-render replaces nodes) before it sends anything, so the element is then located
+   *  in a new snapshot and the action sent once more. A note says so: the page changed since the
+   *  model read it, and the one element with that role and name may not be the one it meant. */
+  private async on(tool: string, what: string, at: string | null, args: Args = {}) {
+    const given = this.need(at, what);
+    try {
+      return await this.act(tool, { ref: await this.locate(given, what), ...args });
+    } catch (e) {
+      if (!(e instanceof BrowserRefusal) || e.code !== "browser_ref_stale") throw e;
+      const now = await this.locate(given, what, true);
+      const el = this.refs.get(now);
+      this.d.note(`${what}: the page replaced ${given}'s element, so this went to the one ${el ? describe(el) : "match"} there now (${now})`);
+      return this.act(tool, { ref: now, ...args });
+    }
+  }
+
+  async click(target: string | null | [number, number]) {
+    if (Array.isArray(target)) await this.act("browser_click", { x: target[0], y: target[1] });
+    else await this.on("browser_click", "click", target);
+  }
+
+  async type(at: string | null, text: string, opts: { replace?: boolean }) {
+    await this.on("browser_type", "type", at, { text, replace: opts.replace || undefined });
   }
 
   /** "Enter", "Escape", "ctrl+a": sent to the page's focused element. */
@@ -856,16 +986,22 @@ class Page {
 
   /** Choose an option of a <select>. Uses the driver's page route when it has one, otherwise the
    *  window's accessibility tree, which changes <select> values in the background. */
-  async select(at: string, option: string) {
-    if (this.d.browser.has("browser_select")) return void await this.act("browser_select", { ref: at, option });
-    const name = this.refs.get(at)?.name;
-    if (!name) throw new Error(`select: read() the page first; ${at} isn't in the latest read`);
+  async select(at: string | null, option: string) {
+    if (this.d.browser.has("browser_select")) return void await this.on("browser_select", "select", at, { option });
+    const given = this.need(at, "select");
+    const name = this.refs.get(given)?.name;
+    if (!name) throw new Error(`select: read() the page first; ${given} isn't in the latest read`);
     const n = await this.win.find(name, "ComboBox");
     if (n === null) throw new Error(`select: no list named "${name}" in the window's accessibility tree`);
     await this.win.select(n, option);
   }
 
-  async go(url: string) { await this.act("browser_navigate", { url }); this.url = url; }
+  async go(url: string) {
+    await this.act("browser_navigate", { url });
+    this.url = url;
+    this.refs.clear(); // the driver drops a tab's snapshot when the tab navigates
+    this.whole = false;
+  }
 
   /** Open a tab in the background, without touching the user's current tab. */
   async newTab(url: string): Promise<Page> {
@@ -878,10 +1014,16 @@ class Page {
     return page;
   }
 
-  /** Close a tab opened with newTab(). The user's own tabs stay open. */
+  /** Close a tab this session opened with newTab(). The driver keeps the list of those tabs and
+   *  refuses any other, so a tab bound again through w.page("its title") closes too, and the
+   *  user's own tabs stay open. */
   async close() {
-    if (!this.openedHere) throw new Error("only tabs opened with newTab() can be closed");
-    await this.act("browser_close_tab", {});
+    try {
+      await this.act("browser_close_tab", {});
+    } catch (e) {
+      if (!(e instanceof BrowserRefusal) || e.code !== "browser_action_unavailable") throw e;
+      throw new Error("this tab wasn't opened with newTab() in this session, so it stays open: only the user closes their own tabs. Ask them to close it if it should go.");
+    }
     this.d.opened.delete(this);
   }
 
@@ -895,20 +1037,25 @@ class Page {
   }
 
   /** Attach an image of the tab's viewport. Chromium doesn't paint a tab that isn't showing, so a
-   *  background tab (one opened with newTab) has no image to capture; the capture would hang. */
+   *  background tab (one opened with newTab, or bound by its title while another tab was selected)
+   *  has no image to capture; the capture would hang. */
   async screenshot() {
-    if (this.openedHere) throw new Error("a background tab isn't painted, so it has no screenshot. Use p.read() for its content; screenshots work on the tab the user has selected.");
+    if (this.background) throw new Error("a background tab isn't painted, so it has no screenshot. Use p.read() for its content; screenshots work on the tab the user has selected.");
     await this.read({ screenshot: true });
   }
 
+  /** Poll until `text` shows on the page (case-insensitive). A timeout says what the page shows
+   *  instead: a sign-in wall or an error page explains the wait without another call. */
   async waitFor(text: string, timeoutMs: number): Promise<string> {
     const end = Date.now() + timeoutMs;
     for (;;) {
-      const out = await this.read({ query: text });
+      const out = await this.read({ query: text }, end); // a page that is still loading is part of the wait
       if (out.toLowerCase().includes(text.toLowerCase())) return out;
-      if (Date.now() > end) throw new Error(`waitFor("${text}") timed out after ${timeoutMs} ms`);
+      if (Date.now() > end) {
+        const [seen] = (await this.read()).split("\nactions:");
+        throw new Error(`waitFor("${text}") timed out after ${timeoutMs} ms. The page shows:\n${seen.length > 700 ? `${seen.slice(0, 700)}...` : seen}`);
+      }
       await sleep(250);
     }
   }
 }
-

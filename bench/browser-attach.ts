@@ -38,7 +38,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { closeTestTabs, driverCalls, EXE, foregroundAwayMs, OUT, PromptWatch, promptSummary, REPO, SERVICE, services, session, type Session } from "./browser-watch.ts";
+import { closeTestTabs, driverCalls, EXE, foregroundAwayMs, OUT, PromptWatch, promptSummary, REPO, SERVICE, serviceCost, services, session, type Session } from "./browser-watch.ts";
 import { textOf } from "./mcp-client.ts";
 import { listWindows, ps, Sampler, timestamp, WIN_TYPES } from "./win.ts";
 
@@ -286,6 +286,15 @@ async function soak(count: number, watch: PromptWatch) {
       const failed = Object.entries(c.checks).filter(([, ok]) => !ok).map(([k]) => k);
       check(`cycle ${n} (${c.kind})`, c.ok, `${failed.length ? `FAILED ${failed.join(", ")}; ` : ""}attach ${c.opens.map((o) => (o.ok ? `${o.attach_ms} ms` : o.error)).join(" | ")}; ${c.prompts.shown} prompt(s) open ${c.prompts.open_ms.join(", ") || "-"} ms; read ${c.opens.map((o) => (o.ok ? o.read_ms : "-")).join(" | ")} ms; page calls ${c.page_calls.foreground_changes} foreground change(s)`);
       writeFileSync(file, JSON.stringify({ driver: EXE, title: flags.title, summary: soakSummary(cycles), cycles }, null, 2));
+    }
+    // What keeping the connection costs: the service with no session left, then 20 seconds later.
+    const before = await serviceCost();
+    await sleep(20_000);
+    const after = await serviceCost();
+    if (before && after) {
+      const idle = { working_set_mb: after.working_set_mb, cpu_s_in_20s_idle: Number((after.cpu_s - before.cpu_s).toFixed(2)) };
+      console.log(`the service while idle: ${JSON.stringify(idle)}`);
+      writeFileSync(file, JSON.stringify({ driver: EXE, title: flags.title, summary: soakSummary(cycles), idle_service: idle, cycles }, null, 2));
     }
   } finally {
     server.close();

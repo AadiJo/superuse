@@ -103,12 +103,15 @@ export type SharedService = { pipe: string; grants: string[]; exitUnusedSecs: nu
 /** The service that holds this desktop's DevTools connections to the user's browsers. A browser
  *  asks its user "Allow remote debugging?" for every new connection, so one process keeps a single
  *  connection per browser and every agent session's page calls go through it: the browser asks
- *  once, not once per session. It closes its connections when it exits, ten minutes after the last
- *  session that used it has gone. The name is per driver build, so a rebuilt or updated driver
- *  gets its own service instead of one still running the old code. */
+ *  once, not once per session. It closes its connections when it exits, eight hours after the last
+ *  session that used it has gone: a working day, so the browser asks about once a day and not at
+ *  the start of most tasks. The browser has no way to remember an approval, and its maintainers
+ *  recommend long connections instead. An idle service holds one socket and uses no CPU. The name
+ *  is per driver build, so a rebuilt or updated driver gets its own service instead of one still
+ *  running the old code. */
 export function browserService(exe: string): SharedService {
   const build = createHash("sha256").update(`${exe}\n${fs.statSync(exe, { throwIfNoEntry: false })?.mtimeMs ?? 0}`).digest("hex").slice(0, 12);
-  return { pipe: String.raw`\\.\pipe\superuse-browser-${build}`, grants: ["existing-profile"], exitUnusedSecs: 600 };
+  return { pipe: String.raw`\\.\pipe\superuse-browser-${build}`, grants: ["existing-profile"], exitUnusedSecs: 8 * 60 * 60 };
 }
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

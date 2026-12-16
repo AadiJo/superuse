@@ -122,6 +122,15 @@ $p.Count`);
   return Number(out.trim()) || 0;
 }
 
+/** What this checkout's running browser service costs while it waits: its memory in MB and the
+ *  CPU seconds it has used since it started. Undefined when no service is running. */
+export async function serviceCost(): Promise<{ working_set_mb: number; cpu_s: number } | undefined> {
+  const out = await ps(`$p = Get-CimInstance Win32_Process -Filter "Name='superuse-driver.exe'" | Where-Object { $_.ExecutablePath -like '*${EXE.replaceAll("/", "\\")}' -and $_.CommandLine -like '* serve *superuse-browser-*' } | Select-Object -First 1
+if ($p) { "$([math]::Round($p.WorkingSetSize / 1MB, 1)) $([math]::Round(($p.KernelModeTime + $p.UserModeTime) / 1e7, 2))" }`);
+  const [mb, cpu] = out.trim().split(" ").map(Number);
+  return Number.isFinite(mb) && Number.isFinite(cpu) ? { working_set_mb: mb, cpu_s: cpu } : undefined;
+}
+
 export type Call = { driver: string; ms: number; ok: boolean };
 
 /** The driver calls a server has traced so far, in order. */

@@ -281,18 +281,21 @@ fn screen_to_bitmap(hwnd: u64, sx: i32, sy: i32) -> (i32, i32) {
     (sx - origin_x, sy - origin_y)
 }
 
-/// Animate the agent cursor to (sx, sy) in screen coordinates and wait for the
-/// glide to finish before returning.  No-op when the overlay is not enabled.
+/// Animate the agent cursor to (sx, sy) in screen coordinates. No-op when the
+/// overlay is not enabled.
 ///
 /// On the very first call the cursor is at the off-screen initial position
 /// (-200, -200).  Animating from there would cause a jarring off-screen fly-in,
-/// so we snap to the target with a ClickPulse first and skip the glide wait.
+/// so we snap to the target with a ClickPulse first and skip the glide.
 ///
-/// For all subsequent calls this defers to
-/// [`crate::overlay::animate_cursor_to`], which sends `MoveTo` and awaits the
-/// render thread's arrival oneshot — that's how we keep the click action
-/// from firing before the cursor has visually landed (the old heuristic
-/// `tokio::sleep(80..600 ms)` was racing the spring-physics glide).
+/// After that, whether the action waits for the cursor depends on the motion:
+///
+/// - A fixed-duration glide (`glide_duration_ms > 0`, which the plugin's fast
+///   cursor sets) never delays the action. The move is sent and this returns
+///   at once, so the input goes out while the cursor is still travelling.
+/// - A speed-based glide (`== 0`, the default) is awaited through
+///   [`crate::overlay::animate_cursor_to`], which sends `MoveTo` and awaits the
+///   render thread's arrival oneshot, so the input lands after the cursor has.
 ///
 /// `key` is the session's cursor key (see [`resolve_cursor_key`]). An empty key
 /// is possible only for a direct platform call without lifecycle metadata; in
@@ -319,15 +322,15 @@ async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target: Option<[f6
         );
         return;
     }
-    // Fixed-duration glide → decouple the click from the render thread. When
-    // `glide_duration_ms > 0` the path completes in exactly that wall-clock time
-    // (see render_state::tick_motion), so instead of `await`-ing the render
-    // thread's arrival oneshot — which couples click latency to overlay FPS and
-    // degrades under many concurrent cursors — we fire the move and sleep the
-    // known duration. The click then lands a deterministic time after dispatch
-    // regardless of render load, while the cursor still animates visually on the
-    // render thread. Speed-based glides (`== 0`, the default) keep the precise
-    // arrival-await since their duration depends on distance.
+    // Fixed-duration glide: send the move and return. The cursor is there to
+    // show the user where the agent acts, and the path completes in exactly
+    // that wall-clock time on the render thread (render_state::tick_motion)
+    // whether or not anything waits for it. Sleeping the duration here cost
+    // every click, key press, typed text and set_value the full glide (80 ms
+    // each in the plugin), even with the cursor already on the target. The
+    // click pulse that follows the input leaves a move that is still landing
+    // on its point alone (render_state's ClickPulse), so the glide isn't cut
+    // short either.
     let motion = crate::overlay::current_motion(key);
     if motion.glide_duration_ms > 0.0 {
         crate::overlay::send_command(
@@ -339,10 +342,6 @@ async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target: Option<[f6
                 target,
             },
         );
-        tokio::time::sleep(std::time::Duration::from_millis(
-            motion.glide_duration_ms as u64,
-        ))
-        .await;
         return;
     }
     crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;

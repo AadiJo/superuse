@@ -22,6 +22,8 @@ Claude Code loads the plugin in place from `plugin/`, so edits apply after `/rel
 
 Several sessions can work at once. Each one's agent cursor carries a label, the client's name and the lowest free number (`Claude Code 2`), so you can tell them apart. Set `SUPERUSE_AGENT` in a session's environment to pick the label yourself.
 
+It also works when WSL itself runs outside your desktop, as it does when a boot-time task, a service or SSH started it. Windows programs started from such a WSL land in Session 0, where there is no desktop to drive. The server then registers a scheduled task named `Superuse desktop session (<distro>)`, which holds one idle `wsl.exe` in your desktop session, and starts the driver through it. The driver then runs at medium integrity, the level of ordinary desktop apps. The task has no trigger, runs only while you are signed in, and is safe to delete. `scripts/doctor.sh` shows which way the driver is started.
+
 Requirements: Windows 11 with WSL2 (x64). Rust only for `--build`.
 
 ## Approvals and privacy
@@ -48,4 +50,4 @@ Headless runs (`claude -p`) can't show prompts. Pre-approve apps there with `SUP
 | `research/` | Research reports (`00-synthesis.md` first) and experiment results (`08-experiments.md`) |
 | `assets/` | Project icon |
 
-Server checks: `node bench/server-check.ts` (sandbox and policy, read-only on the desktop) and `node bench/ui-check.ts` (the window API on fixture windows; sends input, so keep the desktop idle). Setup checks: `node bench/setup-check.ts` (fresh clones in isolated client config). Driver checks: `node bench/acceptance.ts`. Codex app baseline: `bench/codex_app_wizard.sh`. Type check: `npm run typecheck` in `plugin/server`, and at the repo root for the `bench/` and `fork/` scripts.
+Server checks: `node bench/server-check.ts` (sandbox and policy, read-only on the desktop), `node bench/ui-check.ts` (the window API on fixture windows; sends input, so keep the desktop idle) and `node bench/desktop-session.ts` (a server started outside the desktop session). Setup checks: `node bench/setup-check.ts` (fresh clones in isolated client config). Driver checks: `node bench/acceptance.ts`. Codex app baseline: `bench/codex_app_wizard.sh`. Type check: `npm run typecheck` in `plugin/server`, and at the repo root for the `bench/` and `fork/` scripts.

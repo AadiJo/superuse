@@ -21,7 +21,7 @@ import { applyChoices, checkBrowser, checkPolicy, browsersEnabled, type AccessCh
 import { CLIENTS, checkClient, installClient, installed, type Client } from "./setup/clients.ts";
 import { checkDriver, ensureDriver } from "./setup/driver.ts";
 import { commandLog, LAUNCHER, NODE_RECORD, PLUGIN, REPO, VERSION, run, sha256File, timed, writeAtomic, type Check, type Status } from "./setup/lib.ts";
-import { checkServer, verifyApp, verifyBrowser } from "./setup/verify.ts";
+import { checkServer, checkSession, verifyApp, verifyBrowser } from "./setup/verify.ts";
 
 const HELP = `usage: scripts/install.sh [options]     set up or update superuse from this checkout
        scripts/doctor.sh [--json] [--verify] [--clients=...]
@@ -213,6 +213,7 @@ if (!stopEarly) {
   if (!clients.length && !explicit) {
     checks.push({ id: "clients", status: "action", code: "NO_CLIENTS", summary: "neither Claude Code nor Codex is installed", next: "Register superuse in your MCP client by hand (see below), or install one and rerun." });
   }
+  await step(checkSession);
   if (runtimeReady) await step(checkServer);
   if (!installing && opts.verify && runtimeReady) await step(verifyApp);
   await step(!installing && opts.verify && runtimeReady && browsersEnabled() ? verifyBrowser : checkBrowser);

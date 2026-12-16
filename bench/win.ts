@@ -8,10 +8,24 @@
 //
 // Window titles are only read for specific task checks, never logged wholesale, because other
 // windows on this desktop belong to the user.
+//
+// PowerShell runs in the user's desktop session, where the windows are, also when WSL itself was
+// started outside it (plugin/server/desktop-session.ts). Servers a check starts don't get that
+// environment: they have to find the desktop themselves, as they do for a client.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
+import { reachDesktop, type DesktopEnv } from "../plugin/server/desktop-session.ts";
+
+let desktop: Promise<DesktopEnv> | undefined;
+
+/** This process's environment, plus what a Windows program needs to start on the desktop.
+ *  Measured once, with one PowerShell start. */
+export async function desktopSpawnEnv(): Promise<NodeJS.ProcessEnv> {
+  desktop ??= reachDesktop().then((r) => r.env);
+  return { ...process.env, ...(await desktop) };
+}
 
 export const POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 export const WIN_TEMP = String.raw`C:\Users\Aadi\AppData\Local\Temp\superuse`;
@@ -56,9 +70,9 @@ export const encode = (script: string) => Buffer.from(script, "utf16le").toStrin
 
 /** Run a PowerShell snippet on Windows and return its stdout. The exit code is ignored; a run
  * past `timeoutMs` is killed and throws. stdin stays closed, because WSL interop would relay ours. */
-export function ps(script: string, timeoutMs = 60_000): Promise<string> {
+export async function ps(script: string, timeoutMs = 60_000): Promise<string> {
   const proc = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encode(script)],
-    { stdio: ["ignore", "pipe", "pipe"] });
+    { stdio: ["ignore", "pipe", "pipe"], env: await desktopSpawnEnv() });
   let out = "";
   proc.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
   proc.stderr.resume();
@@ -172,7 +186,7 @@ while ($true) {
   [Console]::Out.WriteLine("$($p.X) $($p.Y) $fg"); [Console]::Out.Flush()
   Start-Sleep -Milliseconds ${intervalMs}
 }`;
-    const proc = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(script)], { stdio: ["ignore", "pipe", "ignore"] });
+    const proc = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(script)], { stdio: ["ignore", "pipe", "ignore"], env: await desktopSpawnEnv() });
     const sampler = new Sampler(proc);
     const ready = Promise.withResolvers<void>();
     const timer = setTimeout(ready.resolve, 20_000);

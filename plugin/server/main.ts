@@ -14,6 +14,7 @@
 //      SUPERUSE_AGENT       label in the badge under this server's agent cursor, shown as is (about 19
 //                           characters fit). Default: the MCP client's name and the lowest number no other
 //                           running server holds, e.g. "Claude Code 2" (agent-label.ts)
+//      SUPERUSE_ANCHOR      for checks: a desktop session task of their own (desktop-session.ts)
 
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";

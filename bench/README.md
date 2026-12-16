@@ -13,6 +13,10 @@ The scripts run on Node 24+ through type stripping, with no build step. `npm ins
 
 `node session-check.ts [--idle]` checks that the plugin's driver client starts its session again after the driver ends it, through the real driver, and writes `out/session-check-<time>.json`. `--idle` waits out the driver's real 5-minute idle timeout instead of ending the session.
 
+`node desktop-session.ts [case ...]` checks that a server started outside the Windows desktop session still drives the desktop. It starts servers without `WSL_INTEROP`, each with a scheduled task of its own that it deletes again, and checks that the first call lists real windows, the driver and the browser service run in the desktop session, no console window shows, two servers share one anchor, and a call after the anchor died starts it again. Those cases need a shell whose Windows programs land in Session 0 and are skipped elsewhere. Everywhere, it checks that a server already on the desktop registers no task, and that a driver's exit code and last output reach the caller. Only the `browser_service` case opens a window (one TestPad); none sends input. It writes `out/desktop-session-<time>.json`.
+
+Every check's own PowerShell runs in the desktop session (`desktopSpawnEnv` in `win.ts`), so the checks work from a shell outside it. The servers they start don't get that environment.
+
 `node agent-labels.ts` starts two plugin servers at once, has each click in its own MenuPad window, and captures both windows to `out/agent-labels-<time>/labels.png`, where both cursors must show different labels. It sends input, so run it on an idle desktop.
 
 `node input-locks.ts [fgclicks] [sametype] [samehotkey] [held] [abandoned]` runs two drivers as two agents acting at once on MenuPad windows, and checks the cross-agent input locks (`driver/NOTES.md`, "Input locks across agents"). It writes `out/input-locks-runs/input-locks-<time>.json`. `SUPERUSE_DRIVER` picks the driver.

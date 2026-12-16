@@ -6,7 +6,7 @@ pub mod installed_apps;
 pub mod menu;
 pub mod windows;
 
-pub use apps::{list_descendants, list_processes, related_processes, ProcessInfo};
+pub use apps::{list_descendants, list_processes, process_names, related_processes, ProcessInfo};
 pub use installed_apps::{list_installed_apps, InstalledApp};
 pub(crate) use windows::{
     capture_foreground_target, find_window_by_pid_and_handle,

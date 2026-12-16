@@ -1112,12 +1112,20 @@ impl Tool for ListWindowsTool {
         use superuse_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
-        let (mut windows, pid_to_name) = tokio::task::spawn_blocking(move || {
+        // Names for the listed windows' processes, and for the foreground
+        // one, which the no-match warning below names.
+        let (mut windows, pid_to_name, fg_pid) = tokio::task::spawn_blocking(move || {
+            use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
             let wins = crate::win32::list_windows(filter_pid);
-            let procs = crate::win32::list_processes();
-            let map: std::collections::HashMap<u32, String> =
-                procs.into_iter().map(|p| (p.pid, p.name)).collect();
-            (wins, map)
+            let fg_pid = unsafe {
+                let fg = GetForegroundWindow();
+                let mut p = 0u32;
+                let _ = GetWindowThreadProcessId(fg, Some(&mut p));
+                p
+            };
+            let map = crate::win32::process_names(wins.iter().map(|w| w.pid).chain([fg_pid]));
+            (wins, map, fg_pid)
         })
         .await
         .unwrap_or_default();
@@ -1134,14 +1142,6 @@ impl Tool for ListWindowsTool {
         // Swift surfaces a warning when a pid filter matches nothing.
         let missing_pid_warning = if let Some(fp) = filter_pid {
             if windows.is_empty() {
-                use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-                use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-                let fg_pid = unsafe {
-                    let fg = GetForegroundWindow();
-                    let mut p = 0u32;
-                    let _ = GetWindowThreadProcessId(fg, Some(&mut p));
-                    p
-                };
                 let fg_name = pid_to_name.get(&fg_pid).map(|s| s.as_str()).unwrap_or("?");
                 Some(format!(
                     "⚠️ No windows found for pid {fp}. The pid may be wrong or the app may not \
@@ -1471,15 +1471,11 @@ impl Tool for GetWindowStateTool {
             window.width,
             window.height,
         ));
-        let app_name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
-                .into_iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.name)
-        })
-        .await
-        .ok()
-        .flatten();
+        let app_name =
+            tokio::task::spawn_blocking(move || crate::win32::process_names([pid]).remove(&pid))
+                .await
+                .ok()
+                .flatten();
         use superuse_core::tool_args::ArgsExt;
         // The canonical per-call value overrides all configured limits,
         // including `0` for native resolution. The legacy field retains its

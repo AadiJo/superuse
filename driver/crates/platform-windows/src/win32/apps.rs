@@ -3,9 +3,15 @@
 //! Uses CreateToolhelp32Snapshot / Process32FirstW / Process32NextW (simpler
 //! and more portable than NtQuerySystemInformation or EnumProcesses+psapi).
 
+use std::collections::HashMap;
+
+use windows::core::PWSTR;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 #[derive(Debug, Clone)]
@@ -45,6 +51,58 @@ pub fn list_processes() -> Vec<ProcessInfo> {
         let _ = CloseHandle(snap);
     }
     result
+}
+
+/// Executable names of `pids`, e.g. `chrome.exe`: the `name` [`list_processes`]
+/// reports for each.
+///
+/// Each process is asked for its own image name, which takes microseconds.
+/// Snapshotting every process to name a few took about 10 ms with 450 running,
+/// a quarter of a small `get_window_state`. The snapshot remains the fallback
+/// for a pid that can't be opened (a protected process), so every pid that
+/// [`list_processes`] can name is still named here.
+pub fn process_names(pids: impl IntoIterator<Item = u32>) -> HashMap<u32, String> {
+    let mut names = HashMap::new();
+    let mut unopened = Vec::new();
+    for pid in pids {
+        if names.contains_key(&pid) || unopened.contains(&pid) {
+            continue;
+        }
+        match image_file_name(pid) {
+            Some(name) => {
+                names.insert(pid, name);
+            }
+            None => unopened.push(pid),
+        }
+    }
+    if !unopened.is_empty() {
+        for process in list_processes() {
+            if unopened.contains(&process.pid) {
+                names.insert(process.pid, process.name);
+            }
+        }
+    }
+    names
+}
+
+/// The file name of `pid`'s image, read from the process itself.
+fn image_file_name(pid: u32) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let name = path.rsplit(['\\', '/']).next()?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn decode_wstr(buf: &[u16]) -> String {

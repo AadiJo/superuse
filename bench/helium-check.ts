@@ -6,8 +6,8 @@
 //   node bench/helium-check.ts --claude   headless Claude run only (add --no-helium-mcp to hide the
 //                                         user's own "helium" MCP server and test the plugin alone)
 //
-// The direct run passes only if every step succeeds (including the refusal of a stale ref), the form
-// arrives, and the foreground and cursor end where they started.
+// The direct run passes only if every step succeeds (including typing through a ref from an earlier
+// read), the form arrives, and the foreground and cursor end where they started.
 //
 // It serves a test form from WSL on 127.0.0.1:8765; the form reports each submission back to that
 // server, so the check never reads the user's tabs. Everything happens in a tab the run opens. At
@@ -122,8 +122,9 @@ for (const row of rows) {
 }
 throw failure;`],
   ["read", "return await p.read()"],
-  // A ref from a superseded read must throw, not return as if the text went in.
-  ["stale ref refused", String.raw`const old = (await p.read({query: "Name"})).match(/\[(p\d+:\d+)\] textbox "Name"/)[1]; await p.read({query: "Name"}); try { await p.type(old, "STALE"); } catch (e) { if (/browser_ref_stale/.test(e.message)) return "refused"; throw e; } throw new Error("a stale ref was accepted")`],
+  // A ref from a superseded read names the same field: the text must land there, not be reported
+  // as typed while the driver refused it. bench/api-check.ts covers the refs that must be refused.
+  ["earlier ref still types", String.raw`const old = (await p.read({query: "Name"})).match(/\[(p\d+:\d+)\] textbox "Name"/)[1]; await p.read({query: "Email"}); await p.type(old, "EARLIER", {replace: true}); const now = await p.read({query: "Name"}); if (!now.includes('textbox "Name": EARLIER')) throw new Error("the text is not in Name: " + now.slice(0, 300)); return "typed"`],
   ["type name", String.raw`const r = await p.read({query: "Name"}); await p.type(r.match(/\[(p\d+:\d+)\] textbox "Name"/)[1], "Ada Lovelace", {replace: true}); return "ok"`],
   ["type email", String.raw`const r = await p.read({query: "Email"}); await p.type("ada@example.com", r.match(/\[(p\d+:\d+)\] textbox "Email"/)[1], {replace: true}); return "ok"`],
   ["type notes", String.raw`const r = await p.read({query: "Notes"}); await p.type("typed in the background", r.match(/\[(p\d+:\d+)\] textbox "Notes"/)[1]); return "ok"`],

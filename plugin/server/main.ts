@@ -51,14 +51,15 @@ w.menu("File > Save As...")                  invoke a menu item by its labels (b
 w.waitFor("text", ms?)                       wait until text shows up in the tree; returns matching rows
 w.screenshot()                               attach an image of the window
 
-Web pages in Chrome, Edge, Helium and other Chromium browsers, over the browser's DevTools (background, keys included):
+Web pages in Chrome, Edge, Helium and other Chromium browsers, over the browser's DevTools (background, keys included). Inside a tab use a Page: w.click/type/key don't reach a page in the background.
 w.page(tabText?) -> Page               the selected tab, or the tab whose title or URL contains tabText
                                        (under "browsers": "tab", only the selected tab and tabs you opened)
 p.newTab(url) -> Page                  open your own background tab; leaves the user's tabs alone
 p.read({query?, screenshot?}) -> string  page outline, then actionable refs like [p3:12]
+p.find("Next", role?) -> ref | null    best match by name, like w.find; role like "button"
 p.click(ref | [x, y])   p.type(ref, "text", {replace?})   p.key("Enter" | "ctrl+a")   p.select(ref, "Pro")
 p.go(url)   p.tabs()   p.waitFor("text", ms?)   p.screenshot() (selected tab only)   p.close()  (tabs you opened)
-Refs come from the latest p.read() of that tab. Work in a tab you opened, unless the user asked about a page they have open.
+A ref stays valid across reads and calls while its element is on the page. Open URLs with p.go() or p.newTab(), not the address bar. Work in a tab you opened, unless the user asked about a page they have open.
 
 Input goes to the target window in the background: the user's mouse and focus are not touched. Minimized windows work too (screenshots and pixel clicks don't); leave them minimized.
 If an action is refused in the background, click/type/key/drag/menu accept {foreground: true}, which briefly takes focus and the real cursor; the user may be asked first. Use it only when setValue/select can't do the job.
@@ -67,7 +68,7 @@ An element keeps its number across reads of its window, in later calls too. A nu
 If an action opens a dialog, the result notes the new window; bind it with desktop.window({pid: w.pid, title: "..."}).
 Terminals, password managers and security prompts are off limits. Never type secrets you see on screen into other apps.
 
-Work in few calls: batch several actions and the verifying read into one call. Example:
+Work in few calls: batch several actions and the verifying read into one call. A call is cut off after 90 s: split longer waits and loops. Example:
   const w = await desktop.window("TestPad");
   const ed = await w.find("Text editor");
   await w.setValue(ed, "alpha\\r\\nbeta"); await w.key("ctrl+s");
@@ -79,6 +80,16 @@ const TOOLS = [
 ];
 
 const INSTRUCTIONS = "Windows desktop computer use through one `js` tool: native apps, and web pages in the user's open Chrome, Edge or Helium (w.page(), which attaches to the running browser without a prompt). Batch actions and checks into few calls; input runs in the background without taking the user's mouse.";
+
+/** What the model should do about a failure the engine words tersely, or "". */
+function jsHint(error: string, calls: number): string {
+  const name = error.match(/^'([^']+)' is not defined/)?.[1];
+  if (!name) return "";
+  if (/^(require|process|module|exports|fetch|Buffer|window|document|fs|import)$/.test(name)) {
+    return "\nHint: the code runs in a sandbox with desktop, log, console and setTimeout only: no Node or browser APIs.";
+  }
+  return `\nHint: top-level variables last until the server restarts or js_reset, and this is js call ${calls} since then. If an earlier call set ${name}, set it again (for a window: desktop.window(...)).`;
+}
 
 // --- JSON-RPC over stdio, in both directions (we send elicitation requests to the client) ---
 
@@ -122,14 +133,34 @@ const label = () => agentLabel(clientInfo);
 // Windows go through this server's own driver. Web pages go through the browser service that every
 // server shares.
 const desktop = new Desktop(new Driver(DRIVER, CURSOR, label), new Driver(DRIVER, CURSOR, label, browserService(DRIVER)), policy);
-const sandbox = await Sandbox.create((method, args) => desktop.dispatch(method, args), userWait);
+/** The API calls the running js call has made, in order, so a timeout can say how far it got. */
+let apiCalls: Array<{ method: string; started: number; done: boolean }> = [];
+const sandbox = await Sandbox.create(async (method, args) => {
+  const entry = { method, started: Date.now(), done: false };
+  apiCalls.push(entry);
+  try { return await desktop.dispatch(method, args); } finally { entry.done = true; }
+}, userWait);
+let jsCalls = 0; // since the server started or js_reset
 process.on("unhandledRejection", () => {}); // every API promise is tracked by the sandbox; nothing should land here
 
 /** One js call at a time: the sandbox's queue and logs belong to the call that's running. */
 let runTail: Promise<unknown> = Promise.resolve();
 
+/** For a js call that hit the time limit: which API calls finished and which one it was waiting
+ *  on. Their effects stay, so the model should read the state before it runs the code again. */
+function progress(): string {
+  const done = new Map<string, number>();
+  for (const c of apiCalls) if (c.done) done.set(c.method, (done.get(c.method) ?? 0) + 1);
+  const ran = [...done].map(([method, n]) => (n > 1 ? `${method} x${n}` : method)).join(", ");
+  const stuck = apiCalls.find((c) => !c.done);
+  const waiting = stuck ? `${stuck.method} was still running after ${Math.round((Date.now() - stuck.started) / 1000)} s` : "no API call was running (the code was waiting on something else)";
+  return `\nFinished before the limit: ${ran || "nothing"}; ${waiting}. What finished is not undone: read the state before you retry, and split the rest across calls.`;
+}
+
 async function runJs(code: string) {
   desktop.beginRun();
+  apiCalls = [];
+  jsCalls++;
   const started = performance.now();
   const r = await sandbox.run(code);
   trace({ js: Math.round(performance.now() - started), error: !!r.error });
@@ -137,8 +168,12 @@ async function runJs(code: string) {
   const parts = [...r.logs];
   if (r.hasValue && r.value !== null) parts.push(r.value);
   let error = r.error;
+  if (error && /^timed out after \d+s; the API queue was cleared$/.test(error)) error += progress(); // sandbox.ts's own message
+  else if (error) error += jsHint(error, jsCalls);
   if (error) parts.push(`Error: ${error}`);
-  const unseen = [...new Set(r.errors)].filter((e) => !error?.includes(e));
+  // An un-awaited failure that the main error already quotes ("never bound: ...") isn't repeated.
+  // Each carries the statement it failed at after its first line, so compare first lines.
+  const unseen = [...new Set(r.errors)].filter((e) => !error?.includes(e.split("\n")[0]));
   parts.push(...unseen.map((e) => `Error (in a call that wasn't awaited): ${e}`));
   error ??= unseen[0] ?? null;
   parts.push(...[...out.notes].map((n) => `note: ${n}`));
@@ -166,7 +201,7 @@ async function handle(msg: Message) {
       const name = msg.params?.name;
       const args = (msg.params?.arguments ?? {}) as { code?: unknown };
       if (name === "js_reset") {
-        runTail = runTail.then(() => sandbox.reset());
+        runTail = runTail.then(() => { sandbox.reset(); jsCalls = 0; });
         await runTail;
         return reply({ content: [{ type: "text", text: "context reset" }] });
       }

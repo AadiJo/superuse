@@ -79,6 +79,16 @@ export function driverState(fp = fingerprint()): State {
 const short = (h: string) => h.slice(0, 12);
 const BUILD_HINT = "run scripts/install.sh --build (needs Rust), or publish a release with scripts/release-driver.ts --publish";
 
+/** The driver a plugin folder holds, in a few words, going by the record beside it. Any checkout's
+ *  folder works, so a report can say what another copy would run. */
+export function describeDriver(pluginDir = PLUGIN): string {
+  const sha = sha256File(path.join(pluginDir, "driver", "superuse-driver.exe"));
+  if (sha === null) return "no driver";
+  const record = readJsonFile<Provenance>(path.join(pluginDir, "driver", "superuse-driver.json"));
+  if (record?.sha256 !== sha) return `driver ${short(sha)} of unknown origin`;
+  return record.source === "release" ? `driver release ${record.tag}` : `driver built from sources ${short(record.fingerprint)}`;
+}
+
 /** Report the driver without changing anything. */
 export function checkDriver(): Check {
   const fp = fingerprint();

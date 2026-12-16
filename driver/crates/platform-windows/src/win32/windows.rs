@@ -8,24 +8,26 @@
 //!    the true Win32 stacking for any HWND the Win32 path can see.
 //!
 //! 2. **UI Automation** (extra coverage) — appended after `EnumWindows`,
-//!    contributing only HWNDs Win32 didn't surface. UIA exposes modern
-//!    containers (WebView2 hosts, packaged-UWP frames, Electron container
-//!    HWNDs) that `EnumWindows` may miss or return as wrapper HWNDs. UIA's
-//!    `FindAll(TreeScope::Children, ...)` makes no z-order guarantee, so we
-//!    deliberately do NOT let it reorder anything Win32 already reported.
+//!    contributing only HWNDs Win32 didn't surface. `EnumWindows` stays inside
+//!    the desktop band, so it never reports shell surfaces in other bands
+//!    (Start, Search, the notification center). `FindWindowExW` walks every
+//!    band; the on-screen windows it adds are checked with UIA one at a time
+//!    (`uia::top_level_windows_from_handles`). They make no claim on z-order,
+//!    so they never reorder anything `EnumWindows` already reported.
 //!
 //! Both sources apply the same filters (visible, non-empty title). Minimized
 //! windows remain addressable and are reported as off-screen so callers can
 //! restore them explicitly. The `filter_pid` argument is applied to the merged
-//! list so the union/dedupe pipeline runs unconditionally.
+//! list.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GW_OWNER,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -51,27 +53,21 @@ struct EnumState {
 ///
 /// `EnumWindows` first — its iteration order is the Win32 window manager's
 /// z-order (top-to-bottom), so the merged array's index doubles as a z_index
-/// for any HWND the Win32 path saw. Then UIA-only entries are appended (UIA
-/// makes no z-order guarantee, so it must not be allowed to reorder anything
-/// EnumWindows already reported). The pid filter is applied to the merged
-/// list.
+/// for any HWND the Win32 path saw. Then UIA-only entries are appended (they
+/// carry no z-order guarantee, so they must not reorder anything EnumWindows
+/// already reported).
+///
+/// The UIA step only runs for on-screen windows `EnumWindows` left out. On a
+/// desktop with none (Start, Search and the other shell surfaces closed), the
+/// whole list is Win32 calls on window handles and takes under a millisecond.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    let win32_windows = list_windows_via_win32(None);
-    let uia_windows = crate::uia::enumerate_top_level_windows();
+    let mut merged = list_windows_via_win32(None);
+    let mut seen: HashSet<u64> = merged.iter().map(|w| w.hwnd).collect();
 
-    let mut seen: HashSet<u64> = HashSet::with_capacity(uia_windows.len() + win32_windows.len());
-    let mut merged: Vec<WindowInfo> = Vec::with_capacity(uia_windows.len() + win32_windows.len());
-
-    // EnumWindows first — canonical Win32 z-order.
-    for w in win32_windows {
-        if seen.insert(w.hwnd) {
-            merged.push(w);
-        }
-    }
-    // Then any UIA-only HWND that EnumWindows didn't surface (modern
-    // containers, WebView2 hosts, etc.). These get appended (no claim on
-    // z-order priority relative to the Win32 list).
-    for w in uia_windows {
+    // Then any UIA-only HWND that EnumWindows didn't surface. These get
+    // appended (no claim on z-order priority relative to the Win32 list).
+    let candidates = on_screen_windows_outside_enum(&seen, filter_pid);
+    for w in crate::uia::top_level_windows_from_handles(candidates) {
         if seen.insert(w.hwnd) {
             merged.push(w);
         }
@@ -81,6 +77,48 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
         merged.retain(|w| w.pid == fp);
     }
     merged
+}
+
+/// Top-level windows that `EnumWindows` didn't list (`listed`) and that could
+/// be on screen: visible, titled, not minimized and not cloaked. A closed
+/// Start menu or Search window still exists, visible and titled, but DWM
+/// cloaks it, so a desktop with those closed yields nothing here.
+///
+/// `FindWindowExW` with no parent walks the top-level windows of every band in
+/// z-order; `EnumWindows` reports the desktop band only.
+fn on_screen_windows_outside_enum(listed: &HashSet<u64>, filter_pid: Option<u32>) -> Vec<u64> {
+    // Far more top-level windows than any desktop holds (425 on a busy one).
+    // The walk follows live z-order links, so the cap and the `visited` set
+    // keep a reordering under it from looping.
+    const MAX_WALK: usize = 20_000;
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut out = Vec::new();
+    let mut prev = HWND::default();
+    while visited.len() < MAX_WALK {
+        let hwnd = match unsafe { FindWindowExW(None, prev, None, None) } {
+            Ok(next) if !next.0.is_null() => next,
+            _ => break,
+        };
+        let id = hwnd.0 as u64;
+        if !visited.insert(id) {
+            break;
+        }
+        prev = hwnd;
+        if listed.contains(&id) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+        if filter_pid.is_some_and(|pid| window_owner_pid(id) != Some(pid)) {
+            continue;
+        }
+        if unsafe { GetWindowTextLengthW(hwnd) } == 0
+            || unsafe { IsIconic(hwnd) }.as_bool()
+            || crate::uia::windows_enum::window_is_cloaked(hwnd)
+        {
+            continue;
+        }
+        out.push(id);
+    }
+    out
 }
 
 /// Resolve one exact Win32 window without entering the global UIA tree.
@@ -105,10 +143,10 @@ pub(crate) enum PidWindowLookup {
 
 /// Validate that `hwnd` is a listed top-level window of `pid`.
 ///
-/// Probes the exact HWND through Win32 first, so the common case never waits
-/// on the desktop-wide UIA enumeration (and its 2 s deadline, #4416). Only a
-/// miss falls back to the full Win32 + UIA union, which still resolves
-/// UIA-only windows and names the owning pid of a mismatched HWND.
+/// Probes the exact HWND through Win32 first, so the common case never enters
+/// UIA (and its 2 s deadline, #4416). Only a miss falls back to the full
+/// Win32 + UIA union, which still resolves UIA-only windows and names the
+/// owning pid of a mismatched HWND.
 pub(crate) fn lookup_window_for_pid(pid: u32, hwnd: u64) -> PidWindowLookup {
     lookup_window_for_pid_with(pid, hwnd, find_window_by_pid_and_handle, || {
         list_windows(None)
@@ -133,9 +171,8 @@ fn lookup_window_for_pid_with(
 
 /// List `pid`'s top-level windows, consulting UIA only when Win32 finds none.
 ///
-/// Polling callers (e.g. `launch_app` waiting for a first window) otherwise
-/// pay the UIA desktop-enumeration deadline on every attempt even when
-/// `EnumWindows` already sees the window (#4416).
+/// Polling callers (e.g. `launch_app` waiting for a first window) then never
+/// wait on a UIA provider when `EnumWindows` already sees the window (#4416).
 pub(crate) fn list_windows_win32_first(pid: u32) -> Vec<WindowInfo> {
     win32_first_with(
         || list_windows_via_win32(Some(pid)),

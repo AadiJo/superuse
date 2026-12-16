@@ -1675,28 +1675,38 @@ impl BrowserEngine {
         Ok((conn, native))
     }
 
+    /// The URL of the tab's top-level document. A tab that was just opened has no document URL
+    /// until its first navigation commits, so a call made right after `browser_open_tab` waits
+    /// for that (bounded) instead of refusing a tab that is still opening.
     async fn live_top_level_url(
         &self,
         conn: &CdpConnection,
         cdp_session: &str,
     ) -> Result<String, BrowserRefusal> {
-        let frame_tree = conn
-            .call(Some(cdp_session), "Page.getFrameTree", json!({}))
-            .await
-            .map_err(|error| {
-                route_err("could not prove the live top-level browser document", error)
-            })?;
-        frame_tree
-            .pointer("/frameTree/frame/url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                refuse(
+        const FIRST_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + FIRST_COMMIT_WAIT;
+        loop {
+            let frame_tree = conn
+                .call(Some(cdp_session), "Page.getFrameTree", json!({}))
+                .await
+                .map_err(|error| {
+                    route_err("could not prove the live top-level browser document", error)
+                })?;
+            let url = frame_tree
+                .pointer("/frameTree/frame/url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty());
+            if let Some(url) = url {
+                return Ok(url.to_owned());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refuse(
                     BrowserRefusalCode::BrowserOriginOutsideScope,
-                    "the live top-level browser origin could not be proven",
-                )
-            })
+                    "the live top-level browser origin could not be proven: the tab has not committed a page yet",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     pub(crate) async fn attest_protected_tab(

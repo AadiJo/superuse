@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { browserService } from "../plugin/server/driver.ts";
-import { McpClient } from "./mcp-client.ts";
-import { encode, POWERSHELL, ps, type Sampler } from "./win.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import { McpClient, textOf, type Structured } from "./mcp-client.ts";
+import { encode, listWindows, POWERSHELL, ps, type Sampler } from "./win.ts";
 
 export const REPO = path.dirname(import.meta.dirname);
 export const OUT = path.join(REPO, "bench", "out");
@@ -142,3 +143,29 @@ export async function session(name: string, apps: string, vars: Record<string, s
   return { name, trace, client };
 }
 export type Session = Awaited<ReturnType<typeof session>>;
+
+/** Close test tabs a run left open in the user's browser, by their tab-strip Close buttons, and
+ *  return how many. Only tabs whose title starts with `marker` are touched: any other tab may be
+ *  the user's. `windowTitle` picks the browser's windows, as the checks' --title does. */
+export async function closeTestTabs(windowTitle: string, marker: string): Promise<number> {
+  let closed = 0;
+  await using c = await McpClient.start([EXE, "mcp"], { env: { DO_NOT_TRACK: "1", WSLENV: "DO_NOT_TRACK" } });
+  const indent = (line: string) => line.length - line.trimStart().length;
+  for (const w of (await listWindows(true)).filter((x) => x.title.includes(windowTitle) && x.cls.startsWith("Chrome_WidgetWin"))) {
+    for (let i = 0; i < 5; i++) {
+      const { result } = await c.call("get_window_state", { pid: w.pid, window_id: w.hwnd, include_screenshot: false, max_elements: 600 });
+      const d: Structured = result.structuredContent ?? JSON.parse(textOf(result));
+      const lines = (d.tree_markdown ?? "").split(/\r?\n/);
+      const hit = lines.findIndex((l) => l.includes("TabItem") && l.includes(`"${marker}`));
+      if (hit < 0) break;
+      // The tab's own Close button: one of the next few rows, nested under the tab.
+      const close = lines.slice(hit + 1, hit + 6).find((l) => indent(l) > indent(lines[hit]) && l.includes('Button "Close"'));
+      const row = close?.match(/\[(\d+)\]/)?.[1];
+      if (!row) break;
+      await c.call("click", { element_token: `${d.snapshot_id}:${row}` });
+      closed++;
+      await sleep(1000);
+    }
+  }
+  return closed;
+}

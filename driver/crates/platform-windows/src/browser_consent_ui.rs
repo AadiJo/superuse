@@ -10,6 +10,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, UIA_InvokePatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use crate::uia::UiaNode;
@@ -463,6 +464,19 @@ const PROMPT_DEADLINE: Duration = Duration::from_millis(3500);
 /// A prompt that closed without this handler's action was answered by a person. If they allowed
 /// it, the connection completes within milliseconds and the caller stops waiting on this handler.
 const ANSWERED_ELSEWHERE_GRACE: Duration = Duration::from_millis(300);
+/// Slack on top of the press guard, for the time a press takes to reach the browser.
+const PRESS_GUARD_SLACK: Duration = Duration::from_millis(50);
+/// Allow presses per prompt. The first can land inside the guard; the rest are spare.
+const MAX_PRESSES: u32 = 3;
+
+/// How long after one Allow press the next may follow. Chromium ignores a press on a dialog
+/// button that comes within the system double-click time of the dialog showing, or of the press
+/// before it: its guard against a click meant for whatever the dialog covered. It gives no sign
+/// that it ignored one, so only the prompt closing proves a press worked. Edge's prompt has no
+/// such guard and takes the first press.
+fn press_guard() -> Duration {
+    Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() })) + PRESS_GUARD_SLACK
+}
 
 /// Visible top-level windows of browser process `pid` that another of its windows owns. Chromium
 /// shows a modal such as the consent prompt as one of these, owned by the browser window its user
@@ -542,9 +556,22 @@ pub fn deny_open_prompts(pid: u32, hwnd: u64) -> usize {
     prompts.len()
 }
 
+/// The prompt this handler matched and pressed Allow on. A press moves the keyboard focus onto
+/// Allow, which a fresh match would read as a contradiction, so a later press uses the button this
+/// one matched. `_tree` keeps that button's element alive.
+struct PressedPrompt {
+    dialog: u64,
+    allow: usize,
+    at: Instant,
+    presses: u32,
+    _tree: ConsentNodes,
+}
+
 /// Answer the consent prompt the browser shows for the connection the caller is opening. Looks at
 /// every dialog of the browser process until one reads as the prompt, then invokes its Allow
-/// button through UI Automation, which needs neither the cursor nor the foreground.
+/// button through UI Automation, which needs neither the cursor nor the foreground. It presses as
+/// soon as the prompt reads, and again once the browser's press guard has passed if the prompt is
+/// still open. Accepted means the prompt's window closed after a press, not that a press was sent.
 pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
@@ -555,14 +582,43 @@ pub async fn handle(
         )
     })?;
     prove_window_owner(request.window_id, pid)?;
-    let deadline = Instant::now() + PROMPT_DEADLINE;
+    let started = Instant::now();
+    let mut deadline = started + PROMPT_DEADLINE;
     // Windows that have read as a prompt. A prompt is gone when its window is, not when one read
     // of it comes back empty.
     let mut seen: Vec<u64> = Vec::new();
+    let mut pressed: Option<PressedPrompt> = None;
     let mut last_error = None;
     loop {
         prove_window_owner(request.window_id, pid)?;
-        let dialogs = tokio::task::spawn_blocking(move || read_dialogs(pid))
+        if let Some(prompt) = pressed.as_mut() {
+            if !owned_dialogs(pid).contains(&prompt.dialog) {
+                tracing::debug!(
+                    target: "browser.consent",
+                    presses = prompt.presses,
+                    after_ms = started.elapsed().as_millis() as u64,
+                    "the prompt closed after a press"
+                );
+                return Ok(BrowserConsentOutcome::Accepted);
+            }
+            if prompt.at.elapsed() >= press_guard() && prompt.presses < MAX_PRESSES {
+                unsafe { invoke(prompt.allow) }?;
+                prompt.at = Instant::now();
+                prompt.presses += 1;
+                // Long enough to see this press close the prompt.
+                deadline = deadline.max(prompt.at + press_guard());
+            }
+            if Instant::now() >= deadline {
+                return Err(refusal(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    "the remote-debugging consent prompt stayed open after its exact allow action",
+                ));
+            }
+            tokio::time::sleep(PROMPT_POLL).await;
+            continue;
+        }
+
+        let mut dialogs = tokio::task::spawn_blocking(move || read_dialogs(pid))
             .await
             .map_err(|error| {
                 refusal(
@@ -570,38 +626,55 @@ pub async fn handle(
                     format!("could not inspect the browser consent UI: {error}"),
                 )
             })?;
-        let prompts: Vec<&ConsentNodes> = dialogs
-            .iter()
-            .filter(|(_, tree)| native_prompt_surface_present(&tree.0, TreeRoot::Dialog))
-            .map(|(dialog, tree)| {
-                if !seen.contains(dialog) {
-                    seen.push(*dialog);
-                }
-                tree
-            })
+        let prompts: Vec<usize> = (0..dialogs.len())
+            .filter(|index| native_prompt_surface_present(&dialogs[*index].1 .0, TreeRoot::Dialog))
             .collect();
-        let answered_elsewhere = !seen.is_empty()
-            && !dialogs.iter().any(|(dialog, _)| seen.contains(dialog));
+        for index in &prompts {
+            if !seen.contains(&dialogs[*index].0) {
+                seen.push(dialogs[*index].0);
+            }
+        }
+        let answered_elsewhere =
+            !seen.is_empty() && !dialogs.iter().any(|(dialog, _)| seen.contains(dialog));
         // A read taken while Chromium is still building the prompt can contradict itself; read
-        // again. Allow is only ever invoked on a single read whose layout and focus agree.
+        // again. Allow is only ever matched on a single read whose layout and focus agree.
         let allow = match prompts.as_slice() {
             [] => Ok(None),
-            [prompt] => consent_actions(&prompt.0, TreeRoot::Dialog, native_button_properties)
-                .map(|actions| actions.map(|(allow, _cancel)| allow)),
+            [index] => {
+                consent_actions(&dialogs[*index].1 .0, TreeRoot::Dialog, native_button_properties)
+                    .map(|actions| actions.map(|(allow, _cancel)| (*index, allow)))
+            }
             _ => Err(refusal(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "the browser shows more than one remote-debugging consent prompt, and they cannot be told apart",
             )),
         };
         match allow {
-            Ok(Some(element)) => {
-                let invoked = request.action.perform(|| unsafe { invoke(element) });
-                drop(dialogs);
-                invoked?;
-                return Ok(BrowserConsentOutcome::Accepted);
+            Ok(Some((index, allow))) => {
+                let (dialog, tree) = dialogs.swap_remove(index);
+                request.action.perform(|| unsafe { invoke(allow) })?;
+                let at = Instant::now();
+                tracing::debug!(
+                    target: "browser.consent",
+                    after_ms = at.duration_since(started).as_millis() as u64,
+                    "pressed allow"
+                );
+                // Long enough for this press to close the prompt, or for one more after the guard.
+                deadline = deadline.max(at + press_guard() * 2);
+                pressed = Some(PressedPrompt {
+                    dialog,
+                    allow,
+                    at,
+                    presses: 1,
+                    _tree: tree,
+                });
+                continue;
             }
             Ok(None) => {}
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                tracing::debug!(target: "browser.consent", reason = %error.message, "prompt read refused");
+                last_error = Some(error);
+            }
         }
         drop(dialogs);
         if answered_elsewhere {

@@ -207,7 +207,7 @@ impl SemanticDocument {
                 BrowserVisibility::CssHidden | BrowserVisibility::PageOccluded
             )
         });
-        candidates.sort_by_key(|idx| {
+        candidates.sort_by_cached_key(|idx| {
             (
                 Reverse(query.map_or(0, |query| query_score(&self.nodes[*idx], query))),
                 rank(&self.nodes[*idx]),
@@ -573,6 +573,31 @@ pub(crate) fn compose_accessibility_tree(
 }
 
 fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
+    // Only a positioned, painted box that takes pointer events can cover another node. A page has
+    // few of them, so they are found once. Testing every laid-out node against every node in the
+    // viewport took most of a read's time on a page with a few thousand elements.
+    let overlays: Vec<(i64, Rect, i64)> = layout
+        .nodes
+        .iter()
+        .filter_map(|(&backend, overlay)| {
+            let positioned = overlay
+                .styles
+                .get("position")
+                .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"));
+            let takes_pointer = overlay
+                .styles
+                .get("pointer-events")
+                .is_none_or(|value| value != "none");
+            if !positioned || !takes_pointer || layout_hidden(overlay) {
+                return None;
+            }
+            let bounds = overlay.bounds.filter(|bounds| bounds.has_area())?;
+            Some((backend, bounds, overlay.paint_order?))
+        })
+        .collect();
+    if overlays.is_empty() {
+        return;
+    }
     for node in nodes {
         if node.visibility != BrowserVisibility::InViewport {
             continue;
@@ -586,27 +611,12 @@ fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &Lay
         let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order) else {
             continue;
         };
-        let covered = layout.nodes.iter().any(|(&backend, overlay)| {
-            if backend == target_backend
-                || dom.shares_dom_branch(backend, target_backend)
-                || overlay
-                    .paint_order
-                    .is_none_or(|paint| paint <= target_paint)
-                || !overlay
-                    .styles
-                    .get("position")
-                    .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
-                || overlay
-                    .styles
-                    .get("pointer-events")
-                    .is_some_and(|value| value == "none")
-                || layout_hidden(overlay)
-            {
-                return false;
-            }
-            overlay
-                .bounds
-                .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
+        // The DOM walk is the costly test, so it runs last.
+        let covered = overlays.iter().any(|&(backend, bounds, paint)| {
+            backend != target_backend
+                && paint > target_paint
+                && bounds.covers(target_bounds)
+                && !dom.shares_dom_branch(backend, target_backend)
         });
         if covered {
             node.visibility = BrowserVisibility::PageOccluded;

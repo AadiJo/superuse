@@ -22,7 +22,6 @@ import { timestamp } from "./win.ts";
 
 const REPO = path.dirname(import.meta.dirname);
 const OUT = path.join(REPO, "bench", "out");
-const PORT = 8766;
 const OTHER = "Superuse other tab";
 const OWN = "Superuse own tab";
 
@@ -75,9 +74,11 @@ const tabsOf = (r: { text: string; error: boolean }): Tabs => (r.error ? { count
 
 process.chdir(REPO);
 mkdirSync(OUT, { recursive: true });
-pages.listen(PORT, "127.0.0.1");
+pages.listen(0, "127.0.0.1"); // any free port
 await once(pages, "listening");
-const url = (name: string) => `http://127.0.0.1:${PORT}/${name}`;
+const address = pages.address();
+if (address === null || typeof address === "string") throw new Error("the test page server has no port");
+const url = (name: string) => `http://127.0.0.1:${address.port}/${name}`;
 let all: Tabs | undefined;
 let scoped: Tabs | undefined;
 try {

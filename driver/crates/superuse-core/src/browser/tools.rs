@@ -169,10 +169,13 @@ pub(crate) async fn browser_protected_resource_scope(
     let runtime_session = crate::tool::current_dispatch_authorization_context()
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
+    // This proof runs before the tool and reports as a plain string, which the dispatcher wraps
+    // as its own failure. Lead with the refusal's code, so a caller can still tell a binding the
+    // driver dropped (which it can bind again) from a page it may not touch.
     let (validated, live_origin) = engine
         .attest_protected_tab(&runtime_session, target_id, tab_id)
         .await
-        .map_err(|error| error.message)?;
+        .map_err(|error| format!("{}: {}", error.code.as_str(), error.message))?;
     let target = validated.record;
     let tab = validated.tab;
     let requested_origin = if tool_name == "browser_navigate" {

@@ -204,10 +204,12 @@ async function cycle(n: number, kind: Kind, url: string, watch: PromptWatch) {
     const opens = await Promise.all(sessions.map(async (s) => {
       const { result, ms } = await s.client.call("js", { code: openCode(url) }, 120_000);
       const text = textOf(result);
-      const prepare = driverCalls(s.trace).filter((c) => c.driver === "browser_prepare");
+      // Every driver call the server made for this, with its time: where an attach spends it.
+      const calls = driverCalls(s.trace);
+      const timing = { ms: Math.round(ms), prepare_ms: calls.filter((c) => c.driver === "browser_prepare").map((c) => c.ms), calls: calls.map((c) => `${c.driver} ${c.ms}`) };
       return result.isError
-        ? { ok: false as const, error: text.split("\n")[0].slice(0, 200), ms: Math.round(ms), prepare_ms: prepare.map((c) => c.ms) }
-        : { ok: true as const, ...(JSON.parse(text) as Opened), ms: Math.round(ms), prepare_ms: prepare.map((c) => c.ms) };
+        ? { ok: false as const, error: text.split("\n")[0].slice(0, 200), ...timing }
+        : { ok: true as const, ...(JSON.parse(text) as Opened), ...timing };
     }));
     await sleep(300); // a prompt that opened at the very end still gets seen
     attachSampler.stop();

@@ -1086,7 +1086,12 @@ impl BrowserEngine {
                 )
             })?;
 
-        let mut out = Vec::new();
+        struct PageTarget {
+            cdp_target_id: String,
+            title: String,
+            url: String,
+        }
+        let mut pages = Vec::new();
         for info in infos {
             if info.get("type").and_then(Value::as_str) != Some("page") {
                 continue;
@@ -1099,7 +1104,7 @@ impl BrowserEngine {
             if url.starts_with("devtools://") {
                 continue;
             }
-            let target_id = info
+            let cdp_target_id = info
                 .get("targetId")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
@@ -1114,84 +1119,111 @@ impl BrowserEngine {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+            pages.push(PageTarget {
+                cdp_target_id,
+                title,
+                url,
+            });
+        }
 
-            let window_geometry = match conn
-                .call(
-                    None,
-                    "Browser.getWindowForTarget",
-                    json!({ "targetId": target_id }),
-                )
-                .await
-            {
-                Ok(win) => {
-                    let window_id =
-                        win.get("windowId").and_then(Value::as_i64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                "Browser.getWindowForTarget returned no windowId",
-                            )
-                        })?;
-                    let bounds_v = conn
-                        .call(
-                            None,
-                            "Browser.getWindowBounds",
-                            json!({ "windowId": window_id }),
-                        )
-                        .await
-                        .map_err(|error| {
-                            route_err(
-                                "Browser.getWindowBounds failed while proving the native window",
-                                error,
-                            )
-                        })?;
-                    let b = bounds_v.get("bounds").ok_or_else(|| {
+        // Every bind and every page action re-proves the window through this list, so its cost
+        // grows with the user's open tabs. The window of each page is asked for at once, and
+        // bounds, which belong to a window, are read once per window and not once per tab.
+        let windows = futures_util::future::join_all(pages.iter().map(|page| {
+            conn.call(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": page.cdp_target_id }),
+            )
+        }))
+        .await;
+        // Per page: its CDP window id, `None` when the endpoint has no window geometry, or
+        // absent when the page belongs to no browser window.
+        let mut window_ids: Vec<Option<Option<i64>>> = Vec::with_capacity(pages.len());
+        for window in windows {
+            window_ids.push(match window {
+                Ok(win) => Some(Some(win.get("windowId").and_then(Value::as_i64).ok_or_else(
+                    || {
                         refuse(
                             BrowserRefusalCode::BrowserRouteUnavailable,
-                            "Browser.getWindowBounds returned no bounds object",
+                            "Browser.getWindowForTarget returned no windowId",
                         )
-                    })?;
-                    let number = |field: &str| {
-                        b.get(field).and_then(Value::as_f64).ok_or_else(|| {
-                            refuse(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("Browser.getWindowBounds returned no numeric {field}"),
-                            )
-                        })
-                    };
-                    Some((
-                        window_id,
-                        Rect::new(
-                            number("left")?,
-                            number("top")?,
-                            number("width")?,
-                            number("height")?,
-                        ),
-                    ))
-                }
+                    },
+                )?)),
                 // Electron's browser endpoint can omit this Browser-domain
                 // method entirely. Retain only that explicit unsupported
                 // shape; every transient/vanished-target error fails the
                 // whole proof rather than shrinking it to a false unique set.
-                Err(error) if is_method_unsupported(&error) => None,
+                Err(error) if is_method_unsupported(&error) => Some(None),
                 // A page target Chromium cannot map to any browser window (an
                 // extension side panel, an offscreen document) can never be the
                 // tab of the requested native window, so it is skipped: it enters
                 // neither the geometry correlation nor the title tie-break. Every
                 // other error still fails the whole proof.
-                Err(error) if is_window_not_found(&error) => continue,
+                Err(error) if is_window_not_found(&error) => None,
                 Err(error) => {
                     return Err(route_err(
                         "Browser.getWindowForTarget failed while proving the native window",
                         error,
                     ));
                 }
+            });
+        }
+        let mut distinct: Vec<i64> = window_ids.iter().flatten().flatten().copied().collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let bounds = futures_util::future::join_all(distinct.iter().map(|window_id| {
+            conn.call(
+                None,
+                "Browser.getWindowBounds",
+                json!({ "windowId": window_id }),
+            )
+        }))
+        .await;
+        let mut bounds_by_window = HashMap::new();
+        for (window_id, bounds_v) in distinct.into_iter().zip(bounds) {
+            let bounds_v = bounds_v.map_err(|error| {
+                route_err(
+                    "Browser.getWindowBounds failed while proving the native window",
+                    error,
+                )
+            })?;
+            let b = bounds_v.get("bounds").ok_or_else(|| {
+                refuse(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    "Browser.getWindowBounds returned no bounds object",
+                )
+            })?;
+            let number = |field: &str| {
+                b.get(field).and_then(Value::as_f64).ok_or_else(|| {
+                    refuse(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        format!("Browser.getWindowBounds returned no numeric {field}"),
+                    )
+                })
+            };
+            bounds_by_window.insert(
+                window_id,
+                Rect::new(
+                    number("left")?,
+                    number("top")?,
+                    number("width")?,
+                    number("height")?,
+                ),
+            );
+        }
+
+        let mut out = Vec::new();
+        for (page, window_id) in pages.into_iter().zip(window_ids) {
+            let Some(window_id) = window_id else {
+                continue;
             };
             out.push(CdpWindowCandidate {
-                cdp_target_id: target_id,
-                cdp_window_id: window_geometry.map(|(window_id, _)| window_id),
-                title,
-                url,
-                bounds: window_geometry.map(|(_, bounds)| bounds),
+                cdp_target_id: page.cdp_target_id,
+                cdp_window_id: window_id,
+                title: page.title,
+                url: page.url,
+                bounds: window_id.and_then(|id| bounds_by_window.get(&id).cloned()),
             });
         }
         Ok(out)
@@ -2321,7 +2353,7 @@ impl BrowserEngine {
         tree: Option<&LocalFrameTree>,
         oopif_target_id: Option<&str>,
     ) -> Result<SemanticDocument, BrowserRefusal> {
-        let root = document.get("root").cloned().unwrap_or(Value::Null);
+        let root = document.get("root").unwrap_or(&Value::Null);
         let styles = SEMANTIC_COMPUTED_STYLES
             .iter()
             .map(|value| Value::String((*value).to_owned()))
@@ -2339,7 +2371,7 @@ impl BrowserEngine {
             conn.call(Some(cdp_session), "Page.getLayoutMetrics", json!({})),
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
-        let dom = build_dom_index(&root);
+        let dom = build_dom_index(root);
         let layout = build_layout_index(&layout);
         let viewport = parse_viewport(&metrics);
 
@@ -2685,9 +2717,8 @@ impl BrowserEngine {
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let (document, document_complete) = self.semantic_document(&conn, &cdp_session).await?;
-        let root = document.get("root").cloned().unwrap_or(Value::Null);
-        let url = root
-            .get("documentURL")
+        let url = document
+            .pointer("/root/documentURL")
             .and_then(Value::as_str)
             .unwrap_or(&tab.url)
             .to_owned();

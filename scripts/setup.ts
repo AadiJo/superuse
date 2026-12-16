@@ -2,8 +2,9 @@
 // first; `node scripts/setup.ts --help` lists the options.
 //
 // install: platform -> checkout -> Node -> server dependencies -> driver -> access choices ->
-//   clients -> server check -> update. Runtime pieces come before client registration, so a client
-//   never points at a half-installed server. Rerunning repairs what's stale and changes nothing else.
+//   clients -> desktop session -> server check -> update. Runtime pieces come before client
+//   registration, so a client never points at a half-installed server. Rerunning repairs what's
+//   stale and changes nothing else.
 // doctor: the same checks without changes; --verify also drives a test app (and the browser).
 //
 // Clients run this checkout in place, so an install is as new as the checkout. The update check
@@ -25,7 +26,7 @@ import { applyChoices, checkBrowser, checkPolicy, browsersEnabled, type AccessCh
 import { CLIENTS, checkClient, installClient, installed, type Client } from "./setup/clients.ts";
 import { checkDriver, ensureDriver } from "./setup/driver.ts";
 import { commandLog, describeHead, headOf, LAUNCHER, NODE_RECORD, PLUGIN, REPO, shortSha, VERSION, run, sha256File, timed, writeAtomic, type Check, type Status } from "./setup/lib.ts";
-import { checkServer, verifyApp, verifyBrowser } from "./setup/verify.ts";
+import { checkServer, checkSession, verifyApp, verifyBrowser } from "./setup/verify.ts";
 
 const HELP = `usage: scripts/install.sh [options]     set up or update superuse from this checkout
        scripts/doctor.sh [--json] [--verify] [--clients=...]
@@ -262,6 +263,7 @@ if (!stopEarly) {
   if (!clients.length && !explicit) {
     checks.push({ id: "clients", status: "action", code: "NO_CLIENTS", summary: "neither Claude Code nor Codex is installed", next: "Register superuse in your MCP client by hand (see below), or install one and rerun." });
   }
+  await step(checkSession);
   if (runtimeReady) await step(checkServer);
   if (!installing && opts.verify && runtimeReady) await step(verifyApp);
   await step(!installing && opts.verify && runtimeReady && browsersEnabled() ? verifyBrowser : checkBrowser);

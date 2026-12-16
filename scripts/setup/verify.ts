@@ -4,6 +4,8 @@
 // the launcher finds the recorded Node. Inherited SUPERUSE_APPS/SUPERUSE_FOREGROUND/SUPERUSE_BROWSERS/SUPERUSE_DRIVER
 // are removed, so a variable in this shell can't hide a problem the registered clients would hit.
 //
+// checkSession: which Windows session programs started from here run in, and whether the desktop
+//   is reached directly, through the desktop session task, or not at all.
 // checkServer: handshake, version, QuickJS and the driver's window list (read-only).
 // verifyApp: --verify only. Opens a TestPad built for this run, has the server type into it and
 //   save, then reads the file back. Only that TestPad is pre-approved, for that server process.
@@ -15,8 +17,10 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { McpClient, textOf } from "../../bench/mcp-client.ts";
 import { ps } from "../../bench/win.ts";
+import { NoDesktopSession, reachDesktop } from "../../plugin/server/desktop-session.ts";
 import { browsersByHint } from "./access.ts";
 import { LAUNCHER, REPO, VERSION, run, windowsDir, type Check } from "./lib.ts";
 
@@ -29,6 +33,25 @@ async function js(c: McpClient, code: string, timeoutMs = 60_000) {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Where a Windows program started from this shell runs, measured with PowerShell. A client started
+ *  somewhere else (a GUI, a service) can land in another session; its server finds that out itself.
+ *  Outside the desktop this starts the desktop session task, as the server would on its first call. */
+export async function checkSession(): Promise<Check> {
+  const id = "session";
+  try {
+    const r = await reachDesktop();
+    if (r.route === "direct") return { id, status: "ok", code: "SESSION_DIRECT", summary: `Windows programs started from this shell run in the desktop session (session ${r.session})` };
+    if (r.session === 0) return { id, status: "fail", code: "SESSION_ROUTE_FAILED", summary: `the scheduled task "${r.task}" runs in session 0 too, so the driver can't reach a desktop` };
+    return {
+      id, status: "ok", code: "SESSION_ROUTED",
+      summary: `Windows programs started from this shell run in session ${r.ownSession}, outside the desktop; the driver is started through the scheduled task "${r.task}" (session ${r.session}, medium integrity)`,
+    };
+  } catch (e) {
+    if (e instanceof NoDesktopSession) return { id, status: "action", code: "SESSION_NONE", summary: `no desktop session: ${e.message}`, next: "Sign in to Windows on the PC, then rerun." };
+    return { id, status: "fail", code: "SESSION_ROUTE_FAILED", summary: "couldn't reach the Windows desktop session", evidence: [message(e)] };
+  }
+}
 
 /** `driver` tests another exe (a release candidate) instead of plugin/driver's. */
 export async function checkServer(driver?: string): Promise<Check> {
@@ -49,8 +72,22 @@ export async function checkServer(driver?: string): Promise<Check> {
 /** PowerShell single-quoted string. */
 const q = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
+/** Delete a folder on the Windows drive. Windows keeps a file that was just in use locked for a
+ *  moment (a process still closing, a virus scan), and a delete fails on a locked file: try again
+ *  for two seconds. */
+async function removeDir(dir: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      if (attempt === 10) throw e;
+      await sleep(200);
+    }
+  }
+}
+
 /** Build TestPad into a fresh %TEMP% folder, open notes.txt ("before") in it, and run `use`. Then
- *  close that TestPad, and only it, and delete the folder. */
+ *  close that TestPad, and only it, wait until it is gone, and delete the folder. */
 export async function withTestPad<T>(use: (t: { pid: number; file: string }) => Promise<T>): Promise<T> {
   const temp = windowsDir("TEMP");
   if (!temp) throw new Error("couldn't read %TEMP% through WSL interop");
@@ -65,8 +102,9 @@ export async function withTestPad<T>(use: (t: { pid: number; file: string }) => 
     pid = Number((await ps(`(Start-Process -PassThru ${q(`${win}\\TestPad.exe`)} -ArgumentList ${q(`"${win}\\notes.txt"`)}).Id`)).trim());
     return await use({ pid, file: path.join(dir, "notes.txt") });
   } finally {
-    if (pid) await ps(`Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`);
-    fs.rmSync(dir, { recursive: true, force: true });
+    // TestPad.exe stays locked until its process has fully exited, which Stop-Process doesn't wait for.
+    if (pid) await ps(`Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue; Wait-Process -Id ${pid} -Timeout 10 -ErrorAction SilentlyContinue`);
+    await removeDir(dir);
   }
 }
 

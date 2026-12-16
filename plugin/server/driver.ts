@@ -5,11 +5,15 @@
 //
 // A Driver either owns its runtime, or reaches one that every Superuse server on this desktop
 // shares (browserService below).
+//
+// The driver has to run in the user's desktop session. desktop-session.ts says how to start it
+// there when this process's own Windows programs land somewhere else.
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { createInterface } from "node:readline";
+import { desktopEnv, outsideDesktop, socketAnswers, type DesktopEnv } from "./desktop-session.ts";
 import { VERSION } from "./version.ts";
 
 const TRACE = process.env.SUPERUSE_TRACE;
@@ -73,6 +77,18 @@ type ToolResult = {
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
 
 const TIMEOUT_MS = 20_000;
+const STDERR_LINES = 3; // of the driver's last output, kept for the error when it exits
+const SESSION_CHECK_IDLE_MS = 500; // a driver idle this long has its desktop session checked before its next call
+
+/** The driver process ended. `stderr` is the last of what it wrote there. */
+class DriverExit extends Error {
+  readonly stderr: string;
+  constructor(code: number | null, signal: NodeJS.Signals | null, stderr: string) {
+    const how = signal ? `was killed by ${signal}` : `exited with code ${code}`;
+    super(`the driver process ${how}${stderr ? `, saying: ${stderr}` : ""}; the next call restarts it`);
+    this.stderr = stderr;
+  }
+}
 
 /** A driver runtime shared by every Driver that names the same pipe. The driver process is then a
  *  thin client of it; the first client starts the service, and the service exits by itself once no
@@ -113,6 +129,10 @@ export class Driver {
   private sessionTools = new Set<string>(); // tools whose schema takes a `session` label
   private toolNames = new Set<string>();
   private tail: Promise<unknown> = Promise.resolve();
+  // The interop socket the running driver was started through, when not this process's own, and
+  // when the driver last finished a call.
+  private via: string | undefined;
+  private usedAt = 0;
   private readonly exe: string;
   private readonly cursor: CursorMode;
   private readonly sessionLabel: () => Promise<string>;
@@ -144,23 +164,33 @@ export class Driver {
     this.ready = withTimeout(this.connect(), "starting the driver");
   }
 
-  /** Start the driver process and shake hands. A client of a shared service exits at once when no
-   *  service is listening: start the service then, and try again until it answers. Detached, so
-   *  the service outlives this server; two servers starting one at the same moment is fine, because
-   *  the second service finds the pipe taken and exits. */
+  /** Start the driver process and shake hands.
+   *
+   *  A driver that exits saying it has no interactive session was started outside the desktop
+   *  session: desktopEnv() then names the way in, so start it again. A client of a shared service
+   *  exits at once when no service is listening: start the service then, and try again until it
+   *  answers. Detached, so the service outlives this server; two servers starting one at the same
+   *  moment is fine, because the second service finds the pipe taken and exits. */
   private async connect() {
     const giveUp = Date.now() + TIMEOUT_MS / 2;
     for (let startedService = false; ;) {
-      this.launch();
+      const desktop = await desktopEnv();
+      const started = performance.now();
+      this.launch(desktop);
+      const route = desktop.WSL_INTEROP ? "anchor" : "direct";
       try {
-        return await this.handshake();
+        await this.handshake();
+        return trace({ start: this.shared ? "browser" : "driver", route, ms: Math.round(performance.now() - started), ok: true });
       } catch (e) {
+        trace({ start: this.shared ? "browser" : "driver", route, ms: Math.round(performance.now() - started), ok: false });
         // A process that is still running failed for some other reason.
-        if (!this.shared || this.proc || Date.now() > giveUp) throw e;
+        if (this.proc || Date.now() > giveUp) throw e;
+        if (e instanceof DriverExit && outsideDesktop(e.stderr)) continue;
+        if (!this.shared) throw e;
         if (!startedService) {
           const { pipe, grants, exitUnusedSecs } = this.shared;
           spawn(this.exe, ["serve", "--socket", pipe, ...grants.flatMap((g) => ["--grant", g])],
-            { detached: true, stdio: "ignore", env: this.env({ SUPERUSE_DRIVER_EXIT_UNUSED_SECS: process.env.SUPERUSE_DRIVER_EXIT_UNUSED_SECS ?? String(exitUnusedSecs) }) }).unref();
+            { detached: true, stdio: "ignore", env: { ...this.env({ SUPERUSE_DRIVER_EXIT_UNUSED_SECS: process.env.SUPERUSE_DRIVER_EXIT_UNUSED_SECS ?? String(exitUnusedSecs) }), ...desktop } }).unref();
           startedService = true;
         }
         await sleep(250);
@@ -168,20 +198,38 @@ export class Driver {
     }
   }
 
-  private launch() {
-    const proc = spawn(this.exe, this.shared ? ["mcp", "--socket", this.shared.pipe] : ["mcp"], { env: this.env() });
+  /** `desktop` is added last: it picks the Windows session, and isn't passed on through WSLENV. */
+  private launch(desktop: DesktopEnv) {
+    const proc = spawn(this.exe, this.shared ? ["mcp", "--socket", this.shared.pipe] : ["mcp"], { env: { ...this.env(), ...desktop } });
     this.proc = proc;
+    this.via = desktop.WSL_INTEROP;
     createInterface({ input: proc.stdout }).on("line", (line) => this.onLine(line));
-    proc.stderr.on("data", () => {}); // driver logs; ignored
+    // A write to a driver that has just exited fails with EPIPE. Unhandled, that ends this server;
+    // the exit below already tells the caller.
+    proc.stdin.on("error", () => {});
+    // The driver's log (warnings and errors, in terminal colors). Only its last lines are kept, to
+    // say why it exited.
+    const last: string[] = [];
+    createInterface({ input: proc.stderr }).on("line", (line) => {
+      const text = line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+      if (text) last.push(text.slice(0, 300));
+      if (last.length > STDERR_LINES) last.shift();
+    });
     // A spawn failure (missing exe) emits "error" and may never emit "exit": handle both the same way.
-    const gone = (why: string) => {
+    const gone = (why: Error) => {
       if (this.proc !== proc) return;
       this.proc = null;
-      for (const p of this.pending.values()) p.reject(new Error(why));
+      for (const p of this.pending.values()) p.reject(why);
       this.pending.clear();
     };
-    proc.on("exit", () => gone("the driver process exited; the next call restarts it"));
-    proc.on("error", (e) => gone(`couldn't run the driver at ${this.exe}: ${e.message}`));
+    proc.on("exit", (code, signal) => {
+      // "exit" can come before the last of stderr has been read: give that a moment.
+      const report = () => gone(new DriverExit(code, signal, last.join(" | ")));
+      if (proc.stderr.readableEnded) return report();
+      proc.stderr.once("end", report);
+      setTimeout(report, 200);
+    });
+    proc.on("error", (e) => gone(new Error(`couldn't run the driver at ${this.exe}: ${e.message}`)));
   }
 
   private async handshake() {
@@ -238,6 +286,12 @@ export class Driver {
 
   /** A hung app costs one short error instead of the whole js call. */
   private async callNow(name: string, args: Args): Promise<DriverResult> {
+    // Sign-out ends the driver and the wsl.exe it was started through, and this process may not
+    // hear of either until it writes to the driver: that call would fail. The socket tells sooner.
+    if (this.proc && this.via && performance.now() - this.usedAt > SESSION_CHECK_IDLE_MS && !(await socketAnswers(this.via))) {
+      this.proc.kill();
+      this.proc = null;
+    }
     if (!this.proc) this.start();
     try {
       await this.ready;
@@ -248,13 +302,18 @@ export class Driver {
     }
     const clean: Args = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined && v !== null));
     if (this.sessionTools.has(name)) clean.session = this.session;
-    let res = await this.timedCall(name, clean);
-    // The driver ends a session after 5 idle minutes and then refuses every call on it, before
-    // dispatch, so nothing was sent. Start the session again and retry once.
-    if (res.isError && res.structuredContent?.refusal?.code === "session_ended") {
-      await this.timedCall("start_session", { session: this.session });
-      await this.configureCursor();
+    let res: ToolResult;
+    try {
       res = await this.timedCall(name, clean);
+      // The driver ends a session after 5 idle minutes and then refuses every call on it, before
+      // dispatch, so nothing was sent. Start the session again and retry once.
+      if (res.isError && res.structuredContent?.refusal?.code === "session_ended") {
+        await this.timedCall("start_session", { session: this.session });
+        await this.configureCursor();
+        res = await this.timedCall(name, clean);
+      }
+    } finally {
+      this.usedAt = performance.now();
     }
     const content = res.content ?? [];
     const text = content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");

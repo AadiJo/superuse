@@ -1029,6 +1029,10 @@ impl BrowserEngine {
         };
         let mut setup_pending = false;
         let mut setup_guard = None;
+        // Read before anything can disturb the desktop. Turning the browser's debugging switch
+        // on activates the browser, and the connection prompt restores a minimized window and
+        // takes the foreground. Both are undone after.
+        let desktop = self.platform.desktop_state(window_id).await;
         let mut endpoint = self
             .platform
             .discover_existing_profile_endpoint(pid)
@@ -1239,8 +1243,6 @@ impl BrowserEngine {
             // could not be told from it.
             self.platform.deny_open_consent_prompts(pid, window_id).await;
         }
-        // The connection prompt restores a minimized window and takes the foreground; undo both after.
-        let desktop = self.platform.desktop_state(window_id).await;
         let (claimed, displayed_consent_prompt) = match claim_with_delayed_consent(
             self.pool.claim_existing(&endpoint.ws_url, grant.generation),
             |action| {
@@ -1323,7 +1325,9 @@ impl BrowserEngine {
                 }
             };
         let displayed_consent_prompt = displayed_consent_prompt || fresh_consent_prompt;
-        self.platform.restore_desktop_state(window_id, desktop).await;
+        self.platform
+            .restore_desktop_state(window_id, desktop.clone())
+            .await;
         drop(dial_gate);
         if let Err(_final_claim_error) = claimed {
             self.revoke_existing_profile_grant(
@@ -1360,7 +1364,11 @@ impl BrowserEngine {
                 .commit()
                 .await
             {
-                Ok(closed) => setup.closed_setup_page = closed,
+                Ok(closed) => {
+                    setup.closed_setup_page = closed;
+                    // Closing the setup page can activate the browser once more.
+                    self.platform.restore_desktop_state(window_id, desktop).await;
+                }
                 Err(error) => {
                     self.revoke_existing_profile_grant(
                         &request.session,

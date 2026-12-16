@@ -388,41 +388,27 @@ export class Desktop {
 
   /** Bind the browser behind window `w` over DevTools. The driver's grant on a browser covers one
    *  of its windows at a time: without a grant it refuses the bind with browser_consent_required,
-   *  and with a grant for another window with browser_binding_stale. Either way this attaches and
-   *  binds again.
+   *  and with a grant for another window with browser_binding_stale. Either way this attaches `w`
+   *  and binds again.
    *
-   *  Attaching goes through the browser's front window first. If the browser service has no
-   *  connection to that browser yet, it opens one, and the browser shows "Allow remote debugging?"
-   *  in the window the user activated last; the driver answers that prompt only inside the window
-   *  it prepares. With the connection open, moving the grant to `w` shows no prompt, and pages
-   *  bound through other windows keep working. If `w` can't take the grant, the page binds through
-   *  the front window instead. */
+   *  If the browser service has no connection to that browser yet, attaching opens one, and the
+   *  browser shows "Allow remote debugging?" on the window the user activated last. The driver
+   *  answers that prompt on whichever window shows it. With the connection open, attaching another
+   *  window shows no prompt, and pages bound through other windows keep working. */
   async browserBind(w: Win): Promise<{ target: string; tabs: BrowserTab[]; win: Win }> {
     if (this.policy.browsers === "off") {
       throw new Error(`web pages are reached over the browser's DevTools, which is off. Set "browsers": "tab" in ${this.policy.file}, or use this window's accessibility tree (w.state, w.setValue, w.click).`);
     }
-    const bind = (x: { pid: number; id: number }) => this.browser.call("get_browser_state", { pid: x.pid, window_id: x.id });
-    const attach = (x: { pid: number; id: number }) => this.browser.call("browser_prepare", { pid: x.pid, window_id: x.id, strategy: { kind: "existing_profile" } });
-    let via = w;
-    let r = await bind(w);
+    const bind = () => this.browser.call("get_browser_state", { pid: w.pid, window_id: w.id });
+    let r = await bind();
     if (r.data.refusal?.code === "browser_consent_required" || r.data.refusal?.code === "browser_binding_stale") {
-      const front = await this.frontWindowOf(w);
-      const prep = await attach(front);
+      const prep = await this.browser.call("browser_prepare", { pid: w.pid, window_id: w.id, strategy: { kind: "existing_profile" } });
       if (prep.data.status !== "ok") browserFail(prep, "attaching to the browser");
-      if (front.id !== w.id && (await attach(w)).data.status !== "ok") via = front;
-      r = await bind(via);
+      r = await bind();
     }
     if (r.data.status !== "ok" || !r.data.target_id) browserFail(r, "binding the browser");
     if (r.data.mutation_allowed === false) throw new Error("the browser window is bound read-only (its tab couldn't be matched exactly); bind the window again");
-    if (via !== w) this.note(`bound the browser through its most recently used window, "${via.title}"`);
-    return { target: r.data.target_id, tabs: r.data.tabs ?? [], win: via };
-  }
-
-  /** The front-most normal window of `w`'s process: the window the user activated last. */
-  private async frontWindowOf(w: Win): Promise<Win> {
-    const mine = (await this.listAllWindows()).filter((x) => x.pid === w.pid && x.title && !/remote debugging/i.test(x.title));
-    const front = mine.reduce<DriverWindow | undefined>((a, b) => ((b.z_index ?? -1) > (a?.z_index ?? -1) ? b : a), undefined);
-    return front && front.window_id !== w.id ? this.makeWindow(front) : w;
+    return { target: r.data.target_id, tabs: r.data.tabs ?? [], win: w };
   }
 
   /** Whether pages reach only the selected tab and the tabs this session opened. */

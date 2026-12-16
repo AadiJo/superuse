@@ -393,7 +393,17 @@ impl CdpConnection {
             anyhow::bail!("CDP send failed during {method}: {e}");
         }
 
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        let sent_at = std::time::Instant::now();
+        let reply = tokio::time::timeout(CALL_TIMEOUT, rx).await;
+        // CUA_LOG=browser.cdp=trace prints every DevTools call with its time: where a slow page
+        // read or bind spends it. Method names only, never arguments or results.
+        tracing::trace!(
+            target: "browser.cdp",
+            method,
+            ms = sent_at.elapsed().as_secs_f64() * 1000.0,
+            "call"
+        );
+        match reply {
             Err(_) => {
                 self.demux.pending.lock().unwrap().remove(&id);
                 anyhow::bail!("CDP {method} timed out after {CALL_TIMEOUT:?}")

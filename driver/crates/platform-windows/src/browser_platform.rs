@@ -2810,13 +2810,38 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 
     async fn desktop_state(&self, window_id: u64) -> DesktopState {
         use windows::Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic},
+            Foundation::{BOOL, HWND, LPARAM, TRUE},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible,
+            },
         };
+        struct Search {
+            pid: u32,
+            minimized: Vec<u64>,
+        }
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+            let search = &mut *(data.0 as *mut Search);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid == search.pid && IsWindowVisible(window).as_bool() && IsIconic(window).as_bool()
+            {
+                search.minimized.push(window.0 as usize as u64);
+            }
+            TRUE
+        }
         unsafe {
+            let mut search = Search {
+                pid: 0,
+                minimized: Vec::new(),
+            };
+            GetWindowThreadProcessId(HWND(window_id as isize as *mut _), Some(&mut search.pid));
+            if search.pid != 0 {
+                let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
+            }
             let foreground = GetForegroundWindow();
             DesktopState {
-                minimized: IsIconic(HWND(window_id as isize as *mut _)).as_bool(),
+                minimized: search.minimized,
                 foreground: (!foreground.0.is_null()).then_some(foreground.0 as usize as u64),
             }
         }
@@ -2833,8 +2858,11 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 },
             };
             let hwnd = HWND(window_id as isize as *mut _);
-            if before.minimized && !IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            for minimized in &before.minimized {
+                let window = HWND(*minimized as usize as *mut _);
+                if IsWindow(window).as_bool() && !IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+                }
             }
             let Some(previous) = before.foreground.map(|id| HWND(id as usize as *mut _)) else {
                 return;

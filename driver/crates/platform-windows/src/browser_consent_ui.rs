@@ -125,18 +125,34 @@ fn has_pane_rooted_title_binding(nodes: &[UiaNode], pane_index: usize, name: &st
     has_title && !has_nested_window
 }
 
-fn native_prompt_surfaces(nodes: &[UiaNode]) -> Vec<(usize, usize)> {
+/// Which window's accessibility tree a read walked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeRoot {
+    /// A browser window. An open prompt is a pane two or more levels below its root, beside the
+    /// tab strip and the page.
+    BrowserWindow,
+    /// A consent dialog's own top-level window. The prompt pane is the root.
+    Dialog,
+}
+
+fn native_prompt_surfaces(nodes: &[UiaNode], tree: TreeRoot) -> Vec<(usize, usize)> {
     nodes
         .iter()
         .enumerate()
         .filter_map(|(root_index, root)| {
-            if !is_trusted_prompt_node(nodes, root) || root.depth == 0 {
+            if !is_trusted_prompt_node(nodes, root) {
                 return None;
             }
             let name = node_name(root)?;
             let end = subtree_end(nodes, root_index);
+            // A browser window's own root and its direct children are never a prompt. A dialog's
+            // root is the prompt itself.
+            let pane_may_be_prompt = match tree {
+                TreeRoot::BrowserWindow => root.depth > 1,
+                TreeRoot::Dialog => root.depth == 0,
+            };
             match root.control_type.as_str() {
-                "Window" => {
+                "Window" if root.depth > 0 => {
                     if !has_matching_pane_ancestor(nodes, root_index, name) {
                         return None;
                     }
@@ -149,16 +165,18 @@ fn native_prompt_surfaces(nodes: &[UiaNode]) -> Vec<(usize, usize)> {
                         })
                         .then_some((root_index, end))
                 }
-                "Pane" if root.depth > 1 => has_pane_rooted_title_binding(nodes, root_index, name)
-                    .then_some((root_index, end)),
+                "Pane" if pane_may_be_prompt => {
+                    has_pane_rooted_title_binding(nodes, root_index, name)
+                        .then_some((root_index, end))
+                }
                 _ => None,
             }
         })
         .collect()
 }
 
-fn native_prompt_surface_present(nodes: &[UiaNode]) -> bool {
-    !native_prompt_surfaces(nodes).is_empty()
+fn native_prompt_surface_present(nodes: &[UiaNode], tree: TreeRoot) -> bool {
+    !native_prompt_surfaces(nodes, tree).is_empty()
 }
 
 fn native_button_properties(element_ptr: usize) -> Result<(String, bool), BrowserRefusal> {
@@ -294,14 +312,29 @@ fn select_language_independent_actions(
     ))
 }
 
+/// The Allow and Cancel buttons of the one consent prompt in a browser window's tree.
 fn exact_consent_actions_with<F>(
     nodes: &[UiaNode],
+    properties: F,
+) -> Result<Option<(usize, usize)>, BrowserRefusal>
+where
+    F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
+{
+    consent_actions(nodes, TreeRoot::BrowserWindow, properties)
+}
+
+/// The Allow and Cancel buttons of the one consent prompt in `nodes`, a tree rooted as `tree`
+/// says. `None` without a prompt; a refusal when a prompt is there but its buttons can't be told
+/// apart, or when there are several.
+fn consent_actions<F>(
+    nodes: &[UiaNode],
+    tree: TreeRoot,
     mut properties: F,
 ) -> Result<Option<(usize, usize)>, BrowserRefusal>
 where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
-    let surfaces = native_prompt_surfaces(nodes);
+    let surfaces = native_prompt_surfaces(nodes, tree);
     if surfaces.is_empty() {
         return Ok(None);
     }
@@ -346,6 +379,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn exact_allow_button_with<F>(
     nodes: &[UiaNode],
     properties: F,
@@ -354,10 +388,6 @@ where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
     Ok(exact_consent_actions_with(nodes, properties)?.map(|actions| actions.0))
-}
-
-fn exact_allow_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
-    exact_allow_button_with(nodes, native_button_properties)
 }
 
 fn exact_cancel_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
@@ -398,7 +428,7 @@ pub fn dismiss(pid: u32, hwnd: u64) -> Result<bool, BrowserRefusal> {
     loop {
         prove_window_owner(hwnd, pid)?;
         let tree = crate::uia::walk_tree(hwnd, None);
-        let prompt_present = native_prompt_surface_present(&tree.nodes);
+        let prompt_present = native_prompt_surface_present(&tree.nodes, TreeRoot::BrowserWindow);
         if !prompt_present {
             release_nodes(&tree.nodes);
             return Ok(dismissed);
@@ -425,70 +455,96 @@ pub fn dismiss(pid: u32, hwnd: u64) -> Result<bool, BrowserRefusal> {
     }
 }
 
-/// Close every consent prompt open on the browser window `hwnd`, which Chromium treats as Cancel,
-/// and wait (bounded) for them to go. Prompts are found in the window's accessibility tree, then
-/// matched to their own windows by exact title among the top-level windows `hwnd` owns in the same
-/// process, so the browser's other popups are left alone. Returns how many it closed.
-pub fn deny_open_prompts(pid: u32, hwnd: u64) -> usize {
-    use windows::Win32::Foundation::{BOOL, LPARAM, TRUE, WPARAM};
+/// How often an attach looks for its prompt. A look with no dialog open only lists windows.
+const PROMPT_POLL: Duration = Duration::from_millis(25);
+/// How long an attach looks for its prompt. Shorter than the caller's own bound on this handler,
+/// so a miss reports what the last read saw.
+const PROMPT_DEADLINE: Duration = Duration::from_millis(3500);
+/// A prompt that closed without this handler's action was answered by a person. If they allowed
+/// it, the connection completes within milliseconds and the caller stops waiting on this handler.
+const ANSWERED_ELSEWHERE_GRACE: Duration = Duration::from_millis(300);
+
+/// Visible top-level windows of browser process `pid` that another of its windows owns. Chromium
+/// shows a modal such as the consent prompt as one of these, owned by the browser window its user
+/// activated last. That is not always the window an attach names, and it can be minimized, covered
+/// or on another virtual desktop, so the prompt is looked for here and not in one window's tree.
+fn owned_dialogs(pid: u32) -> Vec<u64> {
+    use windows::Win32::Foundation::{BOOL, LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowTextW, IsWindow, PostMessageW, GW_OWNER, WM_CLOSE,
+        EnumWindows, GetWindow, IsWindowVisible, GW_OWNER,
     };
     struct Search {
-        owner: HWND,
         pid: u32,
-        titles: Vec<String>,
-        found: Vec<HWND>,
+        found: Vec<u64>,
     }
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
         let search = &mut *(data.0 as *mut Search);
         let mut window_pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut window_pid));
-        if window_pid == search.pid && GetWindow(window, GW_OWNER).ok() == Some(search.owner) {
-            let mut text = [0u16; 512];
-            let len = GetWindowTextW(window, &mut text).max(0) as usize;
-            let title = String::from_utf16_lossy(&text[..len]);
-            if search.titles.contains(&title) {
-                search.found.push(window);
+        if window_pid != search.pid || !IsWindowVisible(window).as_bool() {
+            return TRUE;
+        }
+        if let Ok(owner) = GetWindow(window, GW_OWNER) {
+            let mut owner_pid = 0u32;
+            GetWindowThreadProcessId(owner, Some(&mut owner_pid));
+            if owner_pid == search.pid {
+                search.found.push(window.0 as usize as u64);
             }
         }
         TRUE
     }
-
-    if prove_window_owner(hwnd, pid).is_err() {
-        return 0;
-    }
-    let tree = ConsentNodes(crate::uia::walk_tree(hwnd, None).nodes);
-    let titles: Vec<String> = native_prompt_surfaces(&tree.0)
-        .into_iter()
-        .filter_map(|(root, _)| node_name(&tree.0[root]).map(str::to_owned))
-        .collect();
-    drop(tree);
-    if titles.is_empty() {
-        return 0;
-    }
     let mut search = Search {
-        owner: HWND(hwnd as *mut _),
         pid,
-        titles,
         found: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
-        for window in &search.found {
+    }
+    search.found
+}
+
+/// The accessibility tree of each dialog browser process `pid` shows, with the dialog's window.
+/// A dialog's own tree is a dozen nodes whatever page the browser has open.
+fn read_dialogs(pid: u32) -> Vec<(u64, ConsentNodes)> {
+    owned_dialogs(pid)
+        .into_iter()
+        .map(|dialog| (dialog, ConsentNodes(crate::uia::walk_tree(dialog, None).nodes)))
+        .collect()
+}
+
+/// Close every consent prompt browser process `pid` shows, on any of its windows, which Chromium
+/// treats as Cancel, and wait (bounded) for them to go. A prompt outlives the connection that
+/// raised it, and from then on only a person could close it, while it makes the next attach's
+/// prompt ambiguous. `hwnd` is the approved browser window. Returns how many it closed.
+pub fn deny_open_prompts(pid: u32, hwnd: u64) -> usize {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
+
+    if prove_window_owner(hwnd, pid).is_err() {
+        return 0;
+    }
+    let prompts: Vec<HWND> = read_dialogs(pid)
+        .into_iter()
+        .filter(|(_, tree)| native_prompt_surface_present(&tree.0, TreeRoot::Dialog))
+        .map(|(dialog, _)| HWND(dialog as usize as *mut _))
+        .collect();
+    unsafe {
+        for window in &prompts {
             let _ = PostMessageW(*window, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         // Closing a prompt activates the browser window; callers restore the foreground after.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while search.found.iter().any(|window| IsWindow(*window).as_bool())
-            && Instant::now() < deadline
+        while prompts.iter().any(|window| IsWindow(*window).as_bool()) && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
-    search.found.len()
+    prompts.len()
 }
 
+/// Answer the consent prompt the browser shows for the connection the caller is opening. Looks at
+/// every dialog of the browser process until one reads as the prompt, then invokes its Allow
+/// button through UI Automation, which needs neither the cursor nor the foreground.
 pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
@@ -499,41 +555,57 @@ pub async fn handle(
         )
     })?;
     prove_window_owner(request.window_id, pid)?;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut saw_prompt = false;
+    let deadline = Instant::now() + PROMPT_DEADLINE;
+    // Windows that have read as a prompt. A prompt is gone when its window is, not when one read
+    // of it comes back empty.
+    let mut seen: Vec<u64> = Vec::new();
     let mut last_error = None;
     loop {
         prove_window_owner(request.window_id, pid)?;
-        let hwnd = request.window_id;
-        let tree = tokio::task::spawn_blocking(move || {
-            ConsentNodes(crate::uia::walk_tree(hwnd, None).nodes)
-        })
-        .await
-        .map_err(|error| {
-            refusal(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the browser consent UI: {error}"),
-            )
-        })?;
-        let prompt_present = native_prompt_surface_present(&tree.0);
-        saw_prompt |= prompt_present;
-        match exact_allow_button(&tree.0) {
+        let dialogs = tokio::task::spawn_blocking(move || read_dialogs(pid))
+            .await
+            .map_err(|error| {
+                refusal(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not inspect the browser consent UI: {error}"),
+                )
+            })?;
+        let prompts: Vec<&ConsentNodes> = dialogs
+            .iter()
+            .filter(|(_, tree)| native_prompt_surface_present(&tree.0, TreeRoot::Dialog))
+            .map(|(dialog, tree)| {
+                if !seen.contains(dialog) {
+                    seen.push(*dialog);
+                }
+                tree
+            })
+            .collect();
+        let answered_elsewhere = !seen.is_empty()
+            && !dialogs.iter().any(|(dialog, _)| seen.contains(dialog));
+        // A read taken while Chromium is still building the prompt can contradict itself; read
+        // again. Allow is only ever invoked on a single read whose layout and focus agree.
+        let allow = match prompts.as_slice() {
+            [] => Ok(None),
+            [prompt] => consent_actions(&prompt.0, TreeRoot::Dialog, native_button_properties)
+                .map(|actions| actions.map(|(allow, _cancel)| allow)),
+            _ => Err(refusal(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "the browser shows more than one remote-debugging consent prompt, and they cannot be told apart",
+            )),
+        };
+        match allow {
             Ok(Some(element)) => {
                 let invoked = request.action.perform(|| unsafe { invoke(element) });
-                drop(tree);
+                drop(dialogs);
                 invoked?;
                 return Ok(BrowserConsentOutcome::Accepted);
             }
-            Ok(None) => drop(tree),
-            // A read taken while Chromium is still showing the prompt (or restoring a minimized
-            // window for it) can contradict itself; read again. Allow is only ever invoked on a
-            // single read whose layout and focus agree.
-            Err(error) => {
-                drop(tree);
-                last_error = Some(error);
-            }
+            Ok(None) => {}
+            Err(error) => last_error = Some(error),
         }
-        if saw_prompt && !prompt_present {
+        drop(dialogs);
+        if answered_elsewhere {
+            tokio::time::sleep(ANSWERED_ELSEWHERE_GRACE).await;
             return Err(refusal(
                 BrowserRefusalCode::BrowserConsentRevoked,
                 "the person dismissed the browser consent prompt",
@@ -550,7 +622,7 @@ pub async fn handle(
                 )
             }));
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(PROMPT_POLL).await;
     }
 }
 
@@ -811,6 +883,82 @@ mod tests {
         assert_eq!(
             exact_allow_button_with(&browser_root, properties).unwrap(),
             None
+        );
+    }
+
+    /// A prompt as its own window's tree reads: the prompt pane is the root.
+    fn rooted_at_dialog(mut nodes: Vec<UiaNode>) -> Vec<UiaNode> {
+        let lift = nodes[0].depth;
+        for node in &mut nodes {
+            node.depth -= lift.min(node.depth);
+        }
+        nodes
+    }
+
+    fn dialog_allow_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
+        Ok(consent_actions(nodes, TreeRoot::Dialog, properties)?.map(|actions| actions.0))
+    }
+
+    #[test]
+    fn dialog_tree_matches_the_pane_rooted_prompt_at_its_root() {
+        // Edge 159: the dialog window's root is the prompt pane, with the title label under it.
+        let nodes = rooted_at_dialog(pane_rooted_prompt(
+            "Allow remote debugging?",
+            ["Turn off in settings", "Allow", "Cancel"],
+        ));
+        assert_eq!(nodes[0].depth, 0);
+        assert_eq!(dialog_allow_button(&nodes).unwrap(), Some(12));
+        assert_eq!(
+            dialog_allow_button(&rooted_at_dialog(chromium_153_prompt("opaque", ["A", "B", "C"])))
+                .unwrap(),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn dialog_tree_matches_the_window_rooted_prompt_once() {
+        // Helium 158: the root pane wraps a native window of the same name. Only the window rule
+        // may match, or one prompt would read as two.
+        let nodes = rooted_at_dialog(prompt(
+            "Allow remote debugging?",
+            ["Turn off in settings", "Allow", "Cancel"],
+        ));
+        assert_eq!(native_prompt_surfaces(&nodes, TreeRoot::Dialog).len(), 1);
+        assert_eq!(dialog_allow_button(&nodes).unwrap(), Some(12));
+    }
+
+    #[test]
+    fn a_root_pane_is_a_prompt_only_in_a_dialog_tree() {
+        let nodes = rooted_at_dialog(pane_rooted_prompt("opaque title", ["A", "B", "C"]));
+        assert_eq!(exact_allow_button_with(&nodes, properties).unwrap(), None);
+        assert!(!native_prompt_surface_present(&nodes, TreeRoot::BrowserWindow));
+        assert!(native_prompt_surface_present(&nodes, TreeRoot::Dialog));
+    }
+
+    #[test]
+    fn dialog_tree_refuses_other_browser_dialogs() {
+        // No label repeats the root's name: some other three-button dialog.
+        let mut untitled = rooted_at_dialog(pane_rooted_prompt("opaque title", ["A", "B", "C"]));
+        untitled[1].name = Some("different direct title".to_owned());
+        untitled[2].name = Some("different nested title".to_owned());
+        assert_eq!(dialog_allow_button(&untitled).unwrap(), None);
+
+        // The root pane wraps another native window.
+        let mut nested_window = rooted_at_dialog(pane_rooted_prompt("opaque title", ["A", "B", "C"]));
+        nested_window.insert(2, dialog_node("Window", "unrelated native window", 1));
+        assert_eq!(dialog_allow_button(&nested_window).unwrap(), None);
+
+        // The title label is page content.
+        let mut web_title = rooted_at_dialog(chromium_153_prompt("opaque title", ["A", "B", "C"]));
+        web_title[1].in_web_content = true;
+        assert_eq!(dialog_allow_button(&web_title).unwrap(), None);
+
+        // Two buttons, as in a page's own confirm() dialog.
+        let mut two_buttons = rooted_at_dialog(pane_rooted_prompt("opaque title", ["A", "B", "C"]));
+        two_buttons.pop();
+        assert_eq!(
+            dialog_allow_button(&two_buttons).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
         );
     }
 

@@ -1,4 +1,5 @@
-# Type checks for the bench and setup scripts (repo root) and the MCP server (plugin/server).
+# Type checks for the bench and setup scripts (repo root) and the MCP server (plugin/server), and a
+# check that the driver sources on main have a release to install.
 name: ci
 
 on:
@@ -20,3 +21,18 @@ jobs:
         working-directory: plugin/server
       - run: npm run typecheck
         working-directory: plugin/server
+
+  # scripts/install.sh downloads the driver release that driver/release.json pins, and only when
+  # that release was built from the checked-out driver sources. When main's sources have no such
+  # release, every fresh install fails without --build. This job turns that into a red check on
+  # main until a maintainer runs `node scripts/release-driver.ts --publish` and commits
+  # driver/release.json. A pull request only shows the failed step: its release comes after the merge.
+  driver-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/setup/driver.ts
+        continue-on-error: ${{ github.event_name == 'pull_request' }}

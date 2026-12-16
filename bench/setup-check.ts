@@ -16,6 +16,8 @@
 //   auth         a private release without gh login that silently builds or breaks the old install
 //   upgrade      an older recorded plugin version or driver that stays in use after an update
 //   moved        a checkout moved elsewhere that clients keep pointing at
+//   stale        a checkout that falls behind its origin while every check says "current"; a report
+//                that can't say which copy a client runs; an update that never asks for new sessions
 //   preserve     unrelated Codex servers, skills, policy settings or a hand-built driver that get replaced
 //   malformed    a broken policy file that gets overwritten with defaults
 //   no-release   changed driver sources that fall back to an unrelated binary
@@ -26,6 +28,11 @@
 //   --clients    a client that registers superuse but can't call it (runs Claude and Codex with the user's login)
 //
 // Prompt handling (unsupported, accepted, declined) is covered by bench/server-check.ts.
+//
+// When driver/release.json doesn't pin a release of this checkout's driver sources (a branch that
+// changed the driver, before a maintainer publishes), there is nothing to download. Clones then get
+// this checkout's own plugin/driver/superuse-driver.exe, recorded as a build of these sources, and
+// the cases that prove the download (part of fresh, checksum, auth, the driver upgrade) are blocked.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -33,6 +40,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { fingerprint } from "../scripts/setup/driver.ts";
 import { McpClient, textOf } from "./mcp-client.ts";
 import { timestamp } from "./win.ts";
 
@@ -41,7 +49,7 @@ const RUN = path.join(REPO, "bench", "out", `setup-${timestamp()}`);
 const { values: flags } = parseArgs({ options: { build: { type: "boolean" }, browser: { type: "boolean" }, clients: { type: "boolean" } } });
 
 type Status = "ok" | "restart" | "action" | "fail" | "skip";
-type Check = { id: string; status: Status; code: string; summary: string };
+type Check = { id: string; status: Status; code: string; summary: string; evidence?: string[]; next?: string };
 type Report = { outcome: string; checks: Check[]; commands: string[] };
 type Result = { case: string; ok: boolean | "blocked"; detail: string };
 const results: Result[] = [];
@@ -99,7 +107,18 @@ function clone(name: string): string {
   const r = sh("git", ["clone", "-q", "--no-local", REPO, dir]);
   if (r.code !== 0) throw new Error(`clone failed: ${r.stderr}`);
   sh("git", ["-C", dir, "checkout", "-q", sh("git", ["-C", REPO, "rev-parse", "HEAD"]).stdout.trim()]);
+  if (!released) seedDriver(dir);
   return dir;
+}
+
+/** Give a checkout this checkout's driver, recorded as a build of these sources. */
+function seedDriver(checkout: string) {
+  const exe = path.join(REPO, "plugin/driver/superuse-driver.exe");
+  if (!fs.existsSync(exe)) throw new Error(`${NO_RELEASE}, and ${exe} doesn't exist to stand in for it. Build it with scripts/build-driver.sh.`);
+  const dir = path.join(checkout, "plugin/driver");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(exe, path.join(dir, "superuse-driver.exe"));
+  fs.writeFileSync(path.join(dir, "superuse-driver.json"), JSON.stringify({ source: "build", fingerprint: sources, sha256: sha(exe), rustc: "copied from the checkout under test" }));
 }
 
 let step = 0;
@@ -114,7 +133,9 @@ function setup(caseName: string, checkout: string, script: "install" | "doctor",
   let report: Report = { outcome: "unparseable", checks: [], commands: [] };
   try { report = JSON.parse(r.stdout) as Report; } catch { /* kept as unparseable */ }
   const codes = report.checks.map((c) => c.code);
-  return { code: r.code, report, codes, has: (code: string) => codes.includes(code), ran: (re: RegExp) => report.commands.some((c) => re.test(c)), summary: `exit ${r.code} ${report.outcome} [${codes.join(" ")}]` };
+  /** Everything the report says under one check id, for cases that read what it names. */
+  const says = (id: string) => { const c = report.checks.find((x) => x.id === id); return [c?.summary ?? "", ...(c?.evidence ?? []), c?.next ?? ""].join("\n"); };
+  return { code: r.code, report, codes, says, has: (code: string) => codes.includes(code), ran: (re: RegExp) => report.commands.some((c) => re.test(c)), summary: `exit ${r.code} ${report.outcome} [${codes.join(" ")}]` };
 }
 
 /** Hashes of every file a rerun must leave alone. */
@@ -127,7 +148,20 @@ function snapshot(home: string, checkout: string): Record<string, string | null>
 const claudeJson = <T>(env: NodeJS.ProcessEnv, args: string[]) => JSON.parse(sh("claude", args, { env }).stdout) as T;
 const codexJson = <T>(env: NodeJS.ProcessEnv, args: string[]) => JSON.parse(sh("codex", args, { env }).stdout) as T;
 
+/** The server command each client's registration holds, as that client would start it. */
+function registeredCommands(env: NodeJS.ProcessEnv): Record<"claude" | "codex", string> {
+  const plugin = claudeJson<Array<{ id: string; readFromFolder?: string; mcpServers?: Record<string, { command: string }> }>>(env, ["plugin", "list", "--json"]).find((p) => p.id === "superuse@superuse");
+  return {
+    claude: plugin?.mcpServers?.computer?.command.replace("${CLAUDE_PLUGIN_ROOT}", plugin.readFromFolder ?? "") ?? "",
+    codex: codexJson<{ transport: { command: string } }>(env, ["mcp", "get", "superuse", "--json"]).transport.command,
+  };
+}
+
 const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "driver", "release.json"), "utf8")) as { sha256: string; tag: string; fingerprint: string };
+const sources = fingerprint(REPO);
+/** Whether the pinned release was built from this checkout's driver sources, so installs can download it. */
+const released = manifest.fingerprint === sources;
+const NO_RELEASE = `the driver sources (fingerprint ${sources.slice(0, 12)}) have no release: driver/release.json pins ${manifest.tag}`;
 
 // --- cases --------------------------------------------------------------------------------------
 
@@ -140,7 +174,8 @@ const cloneA = clone("clone A");
   check("fresh: outcome restart_required, exit 0", r.code === 0 && r.report.outcome === "restart_required", r.summary);
   const node = fs.readFileSync(path.join(homeA, ".config/superuse/node-path"), "utf8").trim();
   check("fresh: Node downloaded into superuse's own folder and recorded", node.startsWith(path.join(homeA, ".local/share/superuse/node/")), node);
-  check("fresh: driver downloaded, nothing built", r.has("DRIVER_DOWNLOADED") && !r.ran(/build\.sh/) && sha(path.join(cloneA, "plugin/driver/superuse-driver.exe")) === manifest.sha256, r.summary);
+  if (released) check("fresh: driver downloaded, nothing built", r.has("DRIVER_DOWNLOADED") && !r.ran(/build\.sh/) && sha(path.join(cloneA, "plugin/driver/superuse-driver.exe")) === manifest.sha256, r.summary);
+  else blocked("fresh: driver downloaded, nothing built", NO_RELEASE);
   check("fresh: both clients registered", r.has("CLAUDE_RESTART") && r.has("CODEX_RESTART"), r.summary);
   check("fresh: server verified through the launcher", r.has("SERVER_VERIFIED"), r.summary);
 }
@@ -185,7 +220,11 @@ function manifestVersion(checkout: string): string {
 const exeA = path.join(cloneA, "plugin/driver/superuse-driver.exe");
 const recordA = path.join(cloneA, "plugin/driver/superuse-driver.json");
 
-{
+if (!released) {
+  for (const name of ["checksum: a mismatch installs nothing, and a rerun recovers", "auth: a private release without login asks for gh auth login and keeps the old driver", "upgrade: an outdated managed driver is replaced"]) blocked(name, NO_RELEASE);
+}
+
+if (released) {
   fs.rmSync(exeA);
   fs.rmSync(recordA);
   const bad = path.join(RUN, "bad-release.json");
@@ -197,7 +236,7 @@ const recordA = path.join(cloneA, "plugin/driver/superuse-driver.json");
   check("checksum: rerun recovers", again.has("DRIVER_DOWNLOADED") && sha(exeA) === manifest.sha256, again.summary);
 }
 
-{
+if (released) {
   // An older managed driver: its record matches its bytes but names other sources.
   const old = Buffer.from("an older driver build");
   fs.writeFileSync(exeA, old);
@@ -231,6 +270,75 @@ const recordA = path.join(cloneA, "plugin/driver/superuse-driver.json");
   check("moved: every registration follows the new checkout", market?.path === cloneB && codex.transport.command === path.join(cloneB, "plugin/server/run.sh") && skill === path.join(cloneB, "plugin/skills/computer-use"), `${r.summary}; claude ${market?.path}; codex ${codex.transport.command}; skill ${skill}`);
   const back = setup("moved", cloneA, "doctor", envA);
   check("moved: the old checkout's doctor says clients point elsewhere", back.has("CLAUDE_OTHER_CHECKOUT") && back.has("CODEX_STALE"), back.summary);
+  const folder = path.join(cloneB, "plugin");
+  check("moved: and names the copy each client runs", back.says("client:claude").includes(`runs ${folder}: superuse ${manifestVersion(cloneB)}`) && back.says("client:codex").includes(`runs ${folder}: superuse ${manifestVersion(cloneB)}`), back.says("client:claude"));
+}
+
+await staleCase();
+
+/** A user's permanent checkout falls behind its origin. Nothing in the client configuration
+ *  changes when that happens, so only a check against the origin can see it. */
+async function staleCase() {
+  const git = (dir: string, ...args: string[]) => sh("git", ["-C", dir, "-c", "user.name=superuse bench", "-c", "user.email=bench@superuse.invalid", ...args]);
+  const headSha = (dir: string) => git(dir, "rev-parse", "HEAD").stdout.trim();
+  const checkout = (name: string, from: string) => {
+    const dir = path.join(RUN, name);
+    const r = sh("git", ["clone", "-q", "--no-local", from, dir]);
+    if (r.code !== 0) throw new Error(`clone failed: ${r.stderr}`);
+    if (!released) seedDriver(dir);
+    return dir;
+  };
+
+  // An origin this case can move, and the checkout a user installed from it.
+  const origin = clone("origin");
+  git(origin, "checkout", "-q", "-B", "main");
+  const installed = checkout("installed", origin);
+  git(installed, "checkout", "-q", "--detach"); // as AGENTS.md's permanent checkout is: at a commit, on no branch
+  const homeS = newHome("s");
+  fs.mkdirSync(path.join(homeS, ".config/superuse"), { recursive: true });
+  fs.copyFileSync(path.join(homeA, ".config/superuse/node-path"), path.join(homeS, ".config/superuse/node-path")); // reuse A's downloaded Node
+  const envS = userEnv(homeS);
+  const first = setup("stale", installed, "install", envS);
+  check("stale: a checkout at its origin's latest commit installs as current", first.code === 0 && first.report.outcome === "restart_required" && first.has("UPDATE_CURRENT"), first.summary);
+  const [oldSha, oldVersion] = [headSha(installed), manifestVersion(installed)];
+
+  // The origin gets a release the installed checkout doesn't have.
+  const newVersion = "99.0.0";
+  const pj = path.join(origin, "plugin/.claude-plugin/plugin.json");
+  fs.writeFileSync(pj, fs.readFileSync(pj, "utf8").replace(/"version": "[^"]+"/, `"version": "${newVersion}"`));
+  git(origin, "commit", "-q", "-am", "chore: release a newer superuse");
+  const newSha = headSha(origin);
+
+  const behind = setup("stale", installed, "doctor", envS);
+  const fix = ["pull", "--ff-only", "origin", "main"];
+  check("stale: doctor says the checkout the clients run is behind its origin, and how to update it", behind.code === 2 && behind.has("UPDATE_BEHIND") && behind.says("update").includes(`commit ${newSha.slice(0, 7)}`) && behind.says("update").includes(`commit ${oldSha.slice(0, 7)}`) && behind.says("update").includes(fix.join(" ")), `${behind.summary}; ${behind.says("update")}`);
+
+  // Someone with the latest commit checked out elsewhere sees which older copy the clients run.
+  const latest = checkout("latest", origin);
+  const other = setup("stale", latest, "doctor", envS);
+  const older = `runs ${path.join(installed, "plugin")}: superuse ${oldVersion}, commit ${oldSha.slice(0, 7)}`;
+  const named = (["client:claude", "client:codex"] as const).every((id) => other.says(id).includes(older) && other.says(id).includes(`this checkout: superuse ${newVersion}, commit ${newSha.slice(0, 7)}`) && other.says(id).includes("lacks 1 of this checkout's commits"));
+  check("stale: a current checkout's doctor names the older copy each client runs", other.code === 2 && other.has("CLAUDE_OTHER_CHECKOUT") && other.has("CODEX_STALE") && named, `${other.summary}; ${other.says("client:claude")}`);
+
+  // The fix the report names: pull, then install.
+  const pull = git(installed, ...fix);
+  const pulled = setup("stale", installed, "doctor", envS);
+  check("stale: after the pull, doctor says install hasn't run for the new commit", pull.code === 0 && pulled.code === 2 && pulled.has("UPDATE_NOT_INSTALLED") && pulled.has("CLAUDE_STALE"), `${pulled.summary}; ${pull.stderr}`);
+  const fixed = setup("stale", installed, "install", envS);
+  check("stale: install updates Claude's record and asks both clients for a new session", fixed.code === 0 && fixed.report.outcome === "restart_required" && fixed.ran(/plugin update/) && fixed.has("CLAUDE_RESTART") && fixed.has("CODEX_RESTART") && fixed.has("UPDATE_CURRENT"), fixed.summary);
+  for (const [client, cmd] of Object.entries(registeredCommands(envS))) {
+    try {
+      const clean = { SUPERUSE_NODE: undefined, SUPERUSE_DRIVER: undefined, SUPERUSE_APPS: undefined, SUPERUSE_POLICY: undefined };
+      await using c = await McpClient.start([cmd], { env: { ...clean, HOME: homeS, PATH: "/usr/bin:/bin", SUPERUSE_AUDIT: "off" }, elicit: "unsupported" });
+      check(`stale: ${client}'s registered command now starts the newer server`, c.serverInfo.version === newVersion && cmd === path.join(installed, "plugin/server/run.sh"), `server ${c.serverInfo.version} from ${cmd}`);
+    } catch (e) {
+      check(`stale: ${client}'s registered command now starts the newer server`, false, String(e));
+    }
+  }
+  const after = setup("stale", installed, "doctor", envS);
+  check("stale: doctor then reports the new commit as what both clients run", after.code === 0 && after.report.outcome === "server_verified" && (["client:claude", "client:codex"] as const).every((id) => after.says(id).includes(`superuse ${newVersion}, commit ${newSha.slice(0, 7)}`)), `${after.summary}; ${after.says("client:codex")}`);
+  const again = setup("stale", installed, "install", envS);
+  check("stale: a rerun asks for no restart", again.code === 0 && again.report.outcome === "server_verified", again.summary);
 }
 
 const homeC = newHome("c");
@@ -249,13 +357,15 @@ const cloneC = clone("clone C");
   fs.writeFileSync(path.join(skill, "SKILL.md"), "someone else's skill\n");
   const custom = Buffer.from("a hand-built driver");
   fs.mkdirSync(path.join(cloneC, "plugin/driver"), { recursive: true });
+  fs.rmSync(path.join(cloneC, "plugin/driver/superuse-driver.json"), { force: true }); // a hand-built driver has no record
   fs.writeFileSync(path.join(cloneC, "plugin/driver/superuse-driver.exe"), custom);
   const r = setup("preserve", cloneC, "install", envC);
   check("preserve: unknown driver kept and reported; clients wait", r.code === 2 && r.has("DRIVER_UNKNOWN") && r.has("CLIENT_SKIPPED") && fs.readFileSync(path.join(cloneC, "plugin/driver/superuse-driver.exe")).equals(custom), r.summary);
   fs.rmSync(path.join(cloneC, "plugin/driver/superuse-driver.exe")); // the user moves their driver away
+  if (!released) seedDriver(cloneC);
   const r2 = setup("preserve", cloneC, "install", envC);
   check("preserve: policy file untouched", fs.readFileSync(policy, "utf8") === policyText, r2.summary);
-  check("preserve: other Codex server kept, skill conflict reported", fs.readFileSync(path.join(homeC, ".codex/config.toml"), "utf8").includes("[mcp_servers.other]") && r2.has("CODEX_SKILL_CONFLICT") && r2.has("DRIVER_DOWNLOADED"), r2.summary);
+  check("preserve: other Codex server kept, skill conflict reported", fs.readFileSync(path.join(homeC, ".codex/config.toml"), "utf8").includes("[mcp_servers.other]") && r2.has("CODEX_SKILL_CONFLICT") && r2.has(released ? "DRIVER_DOWNLOADED" : "DRIVER_CURRENT"), r2.summary);
   check("preserve: someone else's skill folder kept", fs.readFileSync(path.join(skill, "SKILL.md"), "utf8") === "someone else's skill\n", "");
   const allow = setup("preserve", cloneC, "install", envC, ["--allow-apps=Calculator", "--foreground=ask"]);
   const merged = JSON.parse(fs.readFileSync(policy, "utf8")) as { allow: string[]; deny: string[]; note: string; foreground: string };
@@ -309,11 +419,7 @@ if (flags.clients) await clientRuns();
  *  passed per run (--mcp-config, -c) rather than loaded from the isolated config. */
 async function clientRuns() {
   const { verifyClientRun } = await import("./setup-clients.ts");
-  const plugin = claudeJson<Array<{ id: string; readFromFolder?: string; mcpServers?: Record<string, { command: string }> }>>(envA, ["plugin", "list", "--json"]).find((p) => p.id === "superuse@superuse");
-  const commands = {
-    claude: plugin?.mcpServers?.computer?.command.replace("${CLAUDE_PLUGIN_ROOT}", plugin.readFromFolder ?? "") ?? "",
-    codex: codexJson<{ transport: { command: string } }>(envA, ["mcp", "get", "superuse", "--json"]).transport.command,
-  };
+  const commands = registeredCommands(envA);
   for (const client of ["claude", "codex"] as const) {
     const r = await verifyClientRun(client, commands[client], homeA, path.join(RUN, `client-${client}`));
     if (r.blocked) blocked(`client: ${client} edits TestPad through superuse`, r.detail);
@@ -327,7 +433,7 @@ blocked("agent: Claude and Codex each configure a fresh clone from \"configure t
 fs.writeFileSync(path.join(RUN, "versions.json"), JSON.stringify({
   node: sh(fs.readFileSync(path.join(homeA, ".config/superuse/node-path"), "utf8").trim(), ["-v"]).stdout.trim(),
   claude: sh("claude", ["--version"], { env: envA }).stdout.trim(), codex: sh("codex", ["--version"], { env: envA }).stdout.trim(),
-  plugin: manifestVersion(REPO), release: manifest, commit: sh("git", ["-C", REPO, "rev-parse", "HEAD"]).stdout.trim(),
+  plugin: manifestVersion(REPO), release: manifest, sources, released, commit: sh("git", ["-C", REPO, "rev-parse", "HEAD"]).stdout.trim(),
 }, null, 2));
 fs.writeFileSync(path.join(RUN, "report.json"), JSON.stringify(results, null, 2));
 sh("git", ["-C", cloneA, "worktree", "remove", "--force", path.join(RUN, "worktree")]);

@@ -2,15 +2,25 @@
 // Claude marketplace "superuse" with plugin superuse, Codex's MCP server "superuse", and the
 // skill link ~/.agents/skills/computer-use. If replacing one fails, the previous one is restored.
 //
-// Claude Code loads a directory marketplace's plugins in place (`claude plugin list --json`
-// reports readFromFolder), so the checkout is what runs. Its cache keeps a copy for bookkeeping
-// only; setup never edits or links it.
+// Both clients run superuse in place, so the checkout a client points at is the copy that runs,
+// and that copy is only as new as its checkout:
+//   Claude Code  reads a plugin from a marketplace added from a local folder straight out of that
+//                folder (`claude plugin list --json` reports it as readFromFolder, and
+//                ${CLAUDE_PLUGIN_ROOT} points there). Edits apply at the next session start or
+//                /reload-plugins. When the folder is gone the plugin doesn't load at all.
+//   Codex        stores the launcher's path in config.toml and runs it at session start.
+// Claude also keeps an install record (version, commit) and a cache copy from the last
+// `claude plugin install` or `update`. It loads neither, but `claude plugin list` prints the
+// record's version beside the folder, so setup keeps the record in step. Setup never edits or
+// links the cache.
+//
+// Every check says which copy the client runs: its folder, version, commit and driver.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EXE } from "./driver.ts";
-import { LAUNCHER, PLUGIN, REPO, VERSION, run, sha256File, type Check } from "./lib.ts";
+import { EXE, describeDriver } from "./driver.ts";
+import { LAUNCHER, PLUGIN, REPO, VERSION, describeHead, headOf, readJson, run, sha256File, type Check } from "./lib.ts";
 
 export const CLIENTS = ["claude", "codex"] as const;
 export type Client = (typeof CLIENTS)[number];
@@ -24,6 +34,29 @@ export function installed(client: Client): boolean {
   return run(client, ["--version"]).code === 0;
 }
 
+/** What the plugin folder `dir` holds: version, commit and driver. */
+function describeCopy(dir: string): string {
+  let version = "an unreadable version";
+  try { version = readJson<{ version: string }>(path.join(dir, ".claude-plugin", "plugin.json")).version; } catch { /* the default says so */ }
+  return `superuse ${version}, ${describeHead(headOf(path.dirname(dir)))}, ${describeDriver(dir)}`;
+}
+
+/** Report lines for a client that runs the plugin folder `dir`. When that isn't this checkout's
+ *  folder, this checkout goes beside it, with how far the other one is behind when git can tell. */
+function running(dir: string): string[] {
+  if (dir === PLUGIN) return [`runs ${dir}: ${describeCopy(dir)}`];
+  if (!fs.existsSync(dir)) return [dir ? `runs ${dir}, which is gone: nothing loads` : "the client doesn't say which folder it runs"];
+  const lines = [`runs ${dir}: ${describeCopy(dir)}`, `this checkout: ${describeCopy(PLUGIN)}`];
+  const theirs = headOf(path.dirname(dir));
+  const mine = headOf(REPO);
+  if (theirs && mine && theirs.sha !== mine.sha) {
+    const lacking = run("git", ["-C", REPO, "rev-list", "--count", `${theirs.sha}..${mine.sha}`]);
+    const n = lacking.code === 0 ? Number(lacking.stdout.trim()) : 0;
+    if (n > 0) lines.push(`that copy lacks ${n} of this checkout's commits`);
+  }
+  return lines;
+}
+
 /** Parse a CLI's --json output; null when the command failed or printed something else. */
 function json<T>(client: Client, args: string[]): T | null {
   const r = run(client, args);
@@ -34,7 +67,9 @@ function json<T>(client: Client, args: string[]): T | null {
 // --- Claude Code ---------------------------------------------------------------------------
 
 type ClaudeMarketplace = { name: string; source?: string; path?: string };
-type ClaudePlugin = { id: string; version?: string; scope?: string; enabled?: boolean; installPath?: string; readFromFolder?: string };
+/** `version` is the install record's; `readFromFolder` is the folder Claude loads, and `errors`
+ *  says why it can't. */
+type ClaudePlugin = { id: string; version?: string; scope?: string; enabled?: boolean; installPath?: string; readFromFolder?: string; errors?: string[] };
 
 /** Where a marketplace points, if it's a local folder. Never resolve a missing path: "" would
  *  resolve to the current directory, which is usually this checkout. */
@@ -46,7 +81,9 @@ function claudeState() {
   return { market, plugin: plugins.find((p) => p.id === PLUGIN_ID && p.scope === "user"), others: plugins.filter((p) => p.id.startsWith("superuse@") && p.id !== PLUGIN_ID) };
 }
 
-/** What Claude would run, checked as a package: version, launcher, dependencies and driver. */
+/** What Claude would run, checked as a package: version, launcher, dependencies and driver. A
+ *  Claude Code that reads the folder in place passes the version and driver lines by definition;
+ *  they catch one that loads a copy instead. */
 function checkPackage(dir: string): string[] {
   const problems: string[] = [];
   let version = "";
@@ -63,24 +100,28 @@ export function checkClaude(changed = false): Check {
   const { market, plugin, others } = claudeState();
   const evidence = others.map((p) => `another superuse plugin is installed: ${p.id}`);
   if (!market || !plugin) return { id, status: "action", code: "CLAUDE_NOT_REGISTERED", summary: "superuse isn't installed in Claude Code", evidence, next: "Run scripts/install.sh --clients=claude." };
-  if (marketPath(market) !== REPO) return { id, status: "action", code: "CLAUDE_OTHER_CHECKOUT", summary: `Claude's marketplace points at ${market.path ?? market.source}`, evidence, next: "Run scripts/install.sh --clients=claude from this checkout to point it here." };
-  if (plugin.enabled === false) return { id, status: "action", code: "CLAUDE_DISABLED", summary: "the superuse plugin is disabled", evidence, next: `Run claude plugin enable ${PLUGIN_ID}.` };
   const dir = plugin.readFromFolder ?? plugin.installPath ?? "";
-  if (plugin.version !== VERSION) evidence.push(`Claude recorded version ${plugin.version}, checkout is ${VERSION}`);
+  // Claude says so itself when it can't load the plugin; its cache copy is not a fallback.
+  const broken = (plugin.errors ?? []).map((e) => `Claude can't load it: ${e}`);
+  evidence.push(...(broken.length ? broken : running(dir)));
+  if (marketPath(market) !== REPO) return { id, status: "action", code: "CLAUDE_OTHER_CHECKOUT", summary: `Claude runs another checkout: its marketplace points at ${market.path ?? market.source}`, evidence, next: `Run scripts/install.sh --clients=claude from this checkout to point Claude here. To keep that checkout instead, update it and run its scripts/install.sh.` };
+  if (broken.length) return { id, status: "fail", code: "CLAUDE_LOAD_FAILED", summary: "Claude Code can't load the superuse plugin", evidence, next: "Fix the error above, then rerun scripts/install.sh --clients=claude." };
+  if (plugin.enabled === false) return { id, status: "action", code: "CLAUDE_DISABLED", summary: "the superuse plugin is disabled", evidence, next: `Run claude plugin enable ${PLUGIN_ID}.` };
+  const recordLags = plugin.version !== VERSION;
+  if (recordLags) evidence.push(`Claude's install record says ${plugin.version}, so claude plugin list shows that version`);
   const problems = checkPackage(dir);
-  if (problems.length || plugin.version !== VERSION) {
-    return { id, status: "action", code: "CLAUDE_STALE", summary: `the plugin Claude loads (${dir}) isn't current`, evidence: [...evidence, ...problems], next: "Run scripts/install.sh --clients=claude." };
+  if (problems.length || recordLags) {
+    return { id, status: "action", code: "CLAUDE_STALE", summary: dir === PLUGIN ? `Claude's install record is behind this checkout (${plugin.version}, not ${VERSION})` : `the copy Claude loads (${dir}) isn't current`, evidence: [...evidence, ...problems], next: "Run scripts/install.sh --clients=claude." };
   }
-  evidence.push(`loads ${dir}`);
   return changed
     ? { id, status: "restart", code: "CLAUDE_RESTART", summary: `plugin ${VERSION} registered`, evidence, next: "Start a new Claude Code session (or run /reload-plugins) to load it." }
     : { id, status: "ok", code: "CLAUDE_CURRENT", summary: `plugin ${VERSION} installed`, evidence };
 }
 
-export function installClaude(): Check {
+/** `changed`: this checkout's code moved since the last install, so sessions must reload it. */
+export function installClaude(changed = false): Check {
   const id = "client:claude";
   const before = claudeState();
-  let changed = false;
   const fail = (what: string, r: { stderr: string; stdout: string }): Check => {
     // Point the marketplace back where it was, so a half-finished move doesn't strand the plugin.
     const previous = marketPath(before.market);
@@ -135,6 +176,12 @@ function unportable(s: CodexServer): string[] {
 
 const isCurrent = (s: CodexServer | null) => s?.transport?.command === LAUNCHER && !(s.transport.args ?? []).length;
 
+/** The plugin folder a superuse entry runs: the one holding its launcher or server file. */
+function codexFolder(s: CodexServer): string {
+  const file = [s.transport?.command, ...(s.transport?.args ?? [])].find((a) => SUPERUSE_SERVER.test(a ?? "")) ?? "";
+  return path.dirname(path.dirname(file));
+}
+
 /** Other Codex servers that run a superuse launcher or server: leftovers from older installs. */
 function codexDuplicates(): string[] {
   const all = json<CodexServer[]>("codex", ["mcp", "list", "--json"]) ?? [];
@@ -162,15 +209,16 @@ export function checkCodex(changed = false): Check {
   const link = skillLink();
   if (!server) return { id, status: "action", code: "CODEX_NOT_REGISTERED", summary: "superuse isn't registered in Codex", evidence, next: "Run scripts/install.sh --clients=codex." };
   if (!ownedBySuperuse(server)) return { id, status: "action", code: "CODEX_NAME_TAKEN", summary: `Codex already has an MCP server named "superuse" that isn't superuse (${server.transport?.command ?? server.transport?.type}); setup left it alone`, evidence, next: "Rename or remove that entry (codex mcp remove superuse) if it's not needed, then rerun scripts/install.sh --clients=codex." };
+  evidence.push(...running(codexFolder(server)));
   if (!isCurrent(server)) {
     const manual = unportable(server);
-    return { id, status: "action", code: "CODEX_STALE", summary: `Codex's superuse server runs ${server.transport?.command}`, evidence,
+    return { id, status: "action", code: "CODEX_STALE", summary: `Codex runs another checkout: its superuse server is ${server.transport?.command}`, evidence,
       next: manual.length ? `Its entry has settings setup can't carry over (${manual.join(", ")}); set command = ${JSON.stringify(LAUNCHER)} and args = [] under [mcp_servers.superuse] in Codex's config.toml by hand.` : "Run scripts/install.sh --clients=codex." };
   }
   if (server.enabled === false) return { id, status: "action", code: "CODEX_DISABLED", summary: "Codex's superuse server is disabled", evidence, next: "Set enabled = true under [mcp_servers.superuse] in Codex's config.toml, if the user wants superuse on." };
   if (link === "missing" || link === "stale") return { id, status: "action", code: "CODEX_SKILL_MISSING", summary: "the computer-use skill isn't linked for Codex", evidence, next: "Run scripts/install.sh --clients=codex." };
   if (link === "conflict") return { id, status: "action", code: "CODEX_SKILL_CONFLICT", summary: `${SKILL_LINK} holds something else, so Codex won't load superuse's skill; superuse left it alone`, evidence, next: `Move it away if it isn't needed, then rerun scripts/install.sh --clients=codex. The MCP server works without the skill.` };
-  evidence.push(`runs ${LAUNCHER}`, `skill ${SKILL_LINK}`);
+  evidence.push(`skill ${SKILL_LINK}`);
   return changed
     ? { id, status: "restart", code: "CODEX_RESTART", summary: "MCP server superuse registered", evidence, next: "Start a new Codex session to load it." }
     : { id, status: "ok", code: "CODEX_CURRENT", summary: "MCP server superuse registered", evidence };
@@ -180,10 +228,10 @@ export function checkCodex(changed = false): Check {
 const addArgs = (command: string, args: string[], env: Record<string, string> | null | undefined) =>
   ["mcp", "add", "superuse", ...Object.entries(env ?? {}).flatMap(([k, v]) => ["--env", `${k}=${v}`]), "--", command, ...args];
 
-export function installCodex(): Check {
+/** `changed`: as for installClaude. Codex has no reload, so only a new session picks it up. */
+export function installCodex(changed = false): Check {
   const id = "client:codex";
   const before = codexServer();
-  let changed = false;
   // Replace only our own entry, and only when `codex mcp add` can recreate all of it; checkCodex
   // explains anything else.
   if (!isCurrent(before) && (!before || (ownedBySuperuse(before) && before.enabled !== false && !unportable(before).length))) {
@@ -213,4 +261,4 @@ export function installCodex(): Check {
 }
 
 export const checkClient = (c: Client) => (c === "claude" ? checkClaude() : checkCodex());
-export const installClient = (c: Client) => (c === "claude" ? installClaude() : installCodex());
+export const installClient = (c: Client, changed: boolean) => (c === "claude" ? installClaude(changed) : installCodex(changed));

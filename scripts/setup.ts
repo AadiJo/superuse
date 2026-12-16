@@ -2,9 +2,13 @@
 // first; `node scripts/setup.ts --help` lists the options.
 //
 // install: platform -> checkout -> Node -> server dependencies -> driver -> access choices ->
-//   clients -> server check. Runtime pieces come before client registration, so a client never
-//   points at a half-installed server. Rerunning repairs what's stale and changes nothing else.
+//   clients -> server check -> update. Runtime pieces come before client registration, so a client
+//   never points at a half-installed server. Rerunning repairs what's stale and changes nothing else.
 // doctor: the same checks without changes; --verify also drives a test app (and the browser).
+//
+// Clients run this checkout in place, so an install is as new as the checkout. The update check
+// asks the checkout's origin for its latest commit (one read-only request, nothing fetched) and
+// says when the checkout is behind it. Install never pulls: the report's next step does.
 //
 // The report's outcome, and the exit status:
 //   server_verified   0  installed, and the server works through its launcher
@@ -20,7 +24,7 @@ import { parseArgs } from "node:util";
 import { applyChoices, checkBrowser, checkPolicy, browsersEnabled, type AccessChoices } from "./setup/access.ts";
 import { CLIENTS, checkClient, installClient, installed, type Client } from "./setup/clients.ts";
 import { checkDriver, ensureDriver } from "./setup/driver.ts";
-import { commandLog, LAUNCHER, NODE_RECORD, PLUGIN, REPO, VERSION, run, sha256File, timed, writeAtomic, type Check, type Status } from "./setup/lib.ts";
+import { commandLog, describeHead, headOf, LAUNCHER, NODE_RECORD, PLUGIN, REPO, shortSha, VERSION, run, sha256File, timed, writeAtomic, type Check, type Status } from "./setup/lib.ts";
 import { checkServer, verifyApp, verifyBrowser } from "./setup/verify.ts";
 
 const HELP = `usage: scripts/install.sh [options]     set up or update superuse from this checkout
@@ -176,6 +180,51 @@ function installDeps(): Check {
   return checkDeps();
 }
 
+/** The commit install last set up from this checkout. It sits in node_modules, which git ignores,
+ *  so reinstalled dependencies count as a change too. */
+const INSTALL_MARK = path.join(SERVER_DIR, "node_modules", ".superuse-installed-commit");
+const head = headOf(REPO);
+
+function installedCommit(): string {
+  try { return fs.readFileSync(INSTALL_MARK, "utf8").trim(); } catch { return ""; /* never installed by setup */ }
+}
+
+/** Sessions started before this commit was installed still hold the older server. */
+const codeMoved = () => head !== null && installedCommit() !== head.sha;
+
+/** Whether this checkout has every commit of its origin's default branch, and whether install has
+ *  run since the checkout last moved. A checkout that can't ask its origin is unknown, not ok. */
+function checkUpdate(): Check {
+  const id = "update";
+  if (!head) return { id, status: "skip", code: "UPDATE_UNKNOWN", summary: `${REPO} isn't a git checkout, so setup can't tell whether it's the latest superuse` };
+  const at = describeHead(head);
+  // No prompt for credentials: a private origin without a login is an unknown, not a hang.
+  const remote = run("git", ["-C", REPO, "ls-remote", "--symref", "origin", "HEAD"], { timeout: 20_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" } });
+  const latest = remote.stdout.match(/^([0-9a-f]{40})\tHEAD$/m)?.[1];
+  const named = remote.stdout.match(/^ref: refs\/heads\/(\S+)\tHEAD$/m)?.[1];
+  const branch = named ?? "default branch";
+  if (remote.code !== 0 || !latest) {
+    return { id, status: "skip", code: "UPDATE_UNKNOWN", summary: `couldn't ask origin for its latest commit, so this checkout (${at}) may be behind`, evidence: [remote.stderr.trim().split("\n")[0] || "git ls-remote origin printed no HEAD"] };
+  }
+  // Commits of origin's that this checkout lacks. Git can count them only once they're fetched.
+  const lacking = run("git", ["-C", REPO, "rev-list", "--count", `${head.sha}..${latest}`]);
+  const behind = lacking.code === 0 ? Number(lacking.stdout.trim()) : null;
+  if (behind !== 0) {
+    return {
+      id, status: "action", code: "UPDATE_BEHIND",
+      summary: `this checkout is behind origin's ${branch}: it lacks ${behind === null ? "commits it hasn't fetched" : `${behind} commit${behind === 1 ? "" : "s"}`}, so clients run an older superuse`,
+      evidence: [`this checkout: ${at}`, `origin's ${branch}: commit ${shortSha(latest)}`],
+      // Naming the remote and branch makes the pull work on a detached checkout too.
+      next: `Run git -C ${JSON.stringify(REPO)} pull --ff-only origin ${named ?? "HEAD"}, then scripts/install.sh. If git can't fast-forward, this checkout has commits of its own: rebase or merge them first.`,
+    };
+  }
+  const installed = installedCommit();
+  if (!installing && installed && installed !== head.sha) {
+    return { id, status: "action", code: "UPDATE_NOT_INSTALLED", summary: `this checkout moved from commit ${shortSha(installed)} to ${shortSha(head.sha)} since scripts/install.sh last ran; dependencies, the driver and running sessions may still be the older ones`, next: "Run scripts/install.sh." };
+  }
+  return { id, status: "ok", code: "UPDATE_CURRENT", summary: `${at} has every commit of origin's ${branch}` };
+}
+
 // --- the run ----------------------------------------------------------------------------------
 
 type Outcome = "server_verified" | "restart_required" | "needs_action" | "failed";
@@ -207,7 +256,7 @@ if (!stopEarly) {
     } else if (installing && !runtimeReady) {
       checks.push({ id: `client:${client}`, status: "skip", code: "CLIENT_SKIPPED", summary: "not registered: Node, dependencies or driver above aren't ready" });
     } else {
-      await step(() => (installing ? installClient(client) : checkClient(client)));
+      await step(() => (installing ? installClient(client, codeMoved()) : checkClient(client)));
     }
   }
   if (!clients.length && !explicit) {
@@ -216,6 +265,10 @@ if (!stopEarly) {
   if (runtimeReady) await step(checkServer);
   if (!installing && opts.verify && runtimeReady) await step(verifyApp);
   await step(!installing && opts.verify && runtimeReady && browsersEnabled() ? verifyBrowser : checkBrowser);
+  // Every requested client has now been told about this commit, so the next run won't repeat it.
+  const told = checks.filter((c) => c.id.startsWith("client:")).every((c) => c.status === "ok" || c.status === "restart");
+  if (installing && runtimeReady && head && told && codeMoved()) writeAtomic(INSTALL_MARK, `${head.sha}\n`);
+  await step(checkUpdate);
 }
 
 const outcome: Outcome = checks.some((c) => c.status === "fail") ? "failed"

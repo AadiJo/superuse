@@ -58,6 +58,30 @@ export function sha256File(file: string): string | null {
   try { return sha256(fs.readFileSync(file)); } catch { return null; }
 }
 
+/** The commit a checkout is at. `changed` means tracked files differ from it, so the commit alone
+ *  doesn't say what runs. */
+export type Head = { sha: string; date: string; branch: string | null; changed: boolean };
+
+/** `root`'s commit, or null when it isn't the top folder of a git checkout. A folder that merely
+ *  sits inside some other repository (a git-managed home directory) doesn't count. */
+export function headOf(root: string): Head | null {
+  if (!fs.existsSync(path.join(root, ".git"))) return null;
+  const log = run("git", ["-C", root, "log", "-1", "--format=%H %cs"]);
+  if (log.code !== 0) return null;
+  const [sha, date] = log.stdout.trim().split(" ");
+  const branch = run("git", ["-C", root, "symbolic-ref", "--short", "-q", "HEAD"]).stdout.trim() || null;
+  const status = run("git", ["--no-optional-locks", "-C", root, "status", "--porcelain", "--untracked-files=no"]);
+  return { sha, date, branch, changed: status.stdout.trim() !== "" };
+}
+
+export const shortSha = (sha: string) => sha.slice(0, 7);
+
+/** "commit 3c8aa99 (2026-12-14, main)", for report lines. */
+export function describeHead(head: Head | null): string {
+  if (!head) return "not a git checkout";
+  return `commit ${shortSha(head.sha)} (${head.date}, ${head.branch ?? "detached"})${head.changed ? " with uncommitted changes" : ""}`;
+}
+
 /** Write through a temporary file and rename, so readers never see half a file. */
 export function writeAtomic(file: string, data: string | Buffer, mode?: number) {
   fs.mkdirSync(path.dirname(file), { recursive: true });

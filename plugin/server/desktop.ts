@@ -508,15 +508,24 @@ export class Desktop {
     return rows;
   }
 
+  /** The first window matching `q`. Right after an action a miss is looked up again until the
+   *  window shows or the settle cap passes: a dialog the action opened can take longer to appear
+   *  than the action took to return, and binding it used to fail with "no window matches". */
   private async findWindow(q: WindowQuery): Promise<Win> {
-    const all = await this.listWindows();
-    const hit = all.find((w) => this.approved(w) && matches(w, q));
-    if (hit) return this.makeWindow(hit);
-    // Unapproved apps match on identity only, never on titles, then ask the user.
-    const cand = all.find((w) => !this.approved(w) && matchesApp(w, q));
-    if (cand) {
-      await this.policy.requireApp(appOf(cand), cand.title);
-      return this.makeWindow(cand);
+    const end = Date.now() + (this.recentlyActed ? SETTLE_CAP_MS : 0);
+    let all = await this.listWindows();
+    for (;;) {
+      const hit = all.find((w) => this.approved(w) && matches(w, q));
+      if (hit) return this.makeWindow(hit);
+      // Unapproved apps match on identity only, never on titles, then ask the user.
+      const cand = all.find((w) => !this.approved(w) && matchesApp(w, q));
+      if (cand) {
+        await this.policy.requireApp(appOf(cand), cand.title);
+        return this.makeWindow(cand);
+      }
+      if (Date.now() >= end) break;
+      await sleep(SETTLE_POLL_MS);
+      all = await this.listWindows();
     }
     const ok = all.filter((w) => this.approved(w)).map((w) => `${appOf(w).label} "${w.title ?? ""}"`);
     const others = [...new Set(all.filter((w) => !this.approved(w)).map((w) => appOf(w).label))];

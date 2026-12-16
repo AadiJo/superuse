@@ -119,6 +119,21 @@ return await w.state({query: "Text editor"});`);
     await killTestPad();
     check("a row whose value spans lines keeps its number", !r.error && r.text.includes('value="replaced"'), r.text);
   },
+  // A dialog can take longer to open than the action that opens it takes to return. Binding it in
+  // the next statement used to fail with "no window matches", and cost the model a turn.
+  async new_dialog() {
+    await killTestPad();
+    await editAppendSetup();
+    await using c = await server();
+    const r = await js(c, `const w = await desktop.window("TestPad");
+await w.menu("File > Save As...");
+const dlg = await desktop.window({pid: w.pid, title: "Save As"});
+const rows = await dlg.state({query: "File name"});
+await dlg.key("escape");
+return rows.split("\\n")[0];`);
+    await killTestPad();
+    check("a dialog an action just opened binds in the next statement", !r.error && r.text.includes("Save As"), r.text);
+  },
   // A diff read lists what changed under the numbers the model already has.
   async diff_read() {
     const hwnd = await edgePage("Shift form", SHIFTING_FORM);

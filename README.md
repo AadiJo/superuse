@@ -16,9 +16,23 @@ scripts/install.sh --clients=codex    # just one
 scripts/doctor.sh                     # check an install without changing it; --verify drives a test app
 ```
 
-The installer finds Node 24+ or downloads one for Superuse, installs the server's one dependency, and downloads the driver release that `driver/release.json` pins, checking its SHA-256. The repo is private, so the download needs `gh auth login`. `--build` compiles the driver from source instead, which needs Rust. Then it registers Superuse with each client through the client's own CLI, records the Node it used for GUI-launched clients, and starts the server once to prove it works. Reruns repair what's stale and leave everything else alone, including your policy file. The report ends on `server_verified`, or `restart_required` when a client needs a new session to load the change.
+The installer finds Node 24+ or downloads one for Superuse, installs the server's one dependency, and downloads the driver release that `driver/release.json` pins, checking its SHA-256. The repo is private, so the download needs `gh auth login`. It only downloads a release built from the checkout's driver sources. `--build` compiles the driver from source instead, which needs Rust, and is the only way to install while those sources have no release. Then the installer registers Superuse with each client through the client's own CLI, records the Node it used for GUI-launched clients, and starts the server once to prove it works. Reruns repair what's stale and leave everything else alone, including your policy file. The report ends on `server_verified`, or `restart_required` when a client needs a new session to load the change.
 
-Claude Code loads the plugin in place from `plugin/`, so edits apply after `/reload-plugins`. Other MCP clients run `plugin/server/run.sh` as a stdio server with no arguments; the report prints the full path.
+### What a client runs, and how to update it
+
+Both clients run Superuse out of the checkout you installed from. Claude Code reads that checkout's `plugin/` folder at every session start and on `/reload-plugins`. Codex starts `plugin/server/run.sh` from it. Neither keeps a copy of its own, so a client runs whatever commit that checkout is on, and falls behind when the checkout does.
+
+`claude plugin list` can show an older version than the one that runs. It prints Claude's install record, which changes only on `claude plugin update`, and Claude loads the folder, not the record or the copy under `~/.claude/plugins/cache`. `scripts/doctor.sh` prints the folder, version, commit and driver each client runs. It also asks the checkout's origin for its latest commit and reports `UPDATE_BEHIND` when the checkout lacks it.
+
+To update, pull in that checkout, rerun the installer, and start a new session in each client:
+
+```bash
+git pull --ff-only origin main && scripts/install.sh
+```
+
+Install from a clone you leave on `main`. A checkout you also develop in changes what your clients run every time you switch branches.
+
+Other MCP clients run `plugin/server/run.sh` as a stdio server with no arguments; the report prints the full path.
 
 Several sessions can work at once. Each one's agent cursor carries a label, the client's name and the lowest free number (`Claude Code 2`), so you can tell them apart. Set `SUPERUSE_AGENT` in a session's environment to pick the label yourself.
 

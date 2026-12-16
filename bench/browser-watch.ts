@@ -10,7 +10,7 @@ import { createInterface } from "node:readline";
 import { browserService } from "../plugin/server/driver.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { McpClient, textOf, type Structured } from "./mcp-client.ts";
-import { encode, listWindows, POWERSHELL, ps, type Sampler } from "./win.ts";
+import { desktopSpawnEnv, encode, listWindows, POWERSHELL, ps, type Sampler } from "./win.ts";
 
 export const REPO = path.dirname(import.meta.dirname);
 export const OUT = path.join(REPO, "bench", "out");
@@ -68,7 +68,7 @@ export class PromptWatch {
   private constructor(proc: ChildProcess) { this.proc = proc; }
 
   static async start(): Promise<PromptWatch> {
-    const proc = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(WATCH)], { stdio: ["ignore", "pipe", "ignore"] });
+    const proc = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(WATCH)], { stdio: ["ignore", "pipe", "ignore"], env: await desktopSpawnEnv() });
     const watch = new PromptWatch(proc);
     const ready = Promise.withResolvers<void>();
     createInterface({ input: proc.stdout! }).on("line", (line) => {

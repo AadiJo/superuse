@@ -274,8 +274,10 @@ function identityOf(indent: number, rest: string): string {
 
 // --- Desktop: windows, binding, dispatch ---
 
-/** A page call the driver refused because its binding is gone, not because of what it asked. */
-const DROPPED_BINDING = /\((browser_binding_stale|browser_consent_required)\)/;
+/** A page call the driver refused because its binding is gone, not because of what it asked.
+ *  The code is the refusal's own, or leads the message when the driver's proof before a call
+ *  refused. A stale ref has another code and is the model's to fix with a new read. */
+const DROPPED_BINDING = /\b(browser_binding_stale|browser_consent_required)\b/;
 
 export class Desktop {
   out: RunOutput = { images: [], notes: new Set() };

@@ -33,7 +33,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { driverCalls, EXE, foregroundAwayMs, OUT, PromptWatch, promptSummary, REPO, services, session, type Session } from "./browser-watch.ts";
 import { textOf } from "./mcp-client.ts";
-import { encode, POWERSHELL, ps, Sampler, timestamp, WIN_TEMP, WSL_TEMP } from "./win.ts";
+import { desktopSpawnEnv, encode, POWERSHELL, ps, Sampler, timestamp, WIN_TEMP, WSL_TEMP } from "./win.ts";
 
 const EDGE = String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`;
 const PROFILE = "attach-edge";
@@ -140,14 +140,14 @@ const activate = (hwnd: number) => ps(WINDOWS + `[SuperuseB]::Activate([IntPtr]$
 const foreground = async () => Number((await ps(WINDOWS + "[SuperuseB]::GetForegroundWindow().ToInt64()")).trim());
 
 /** An always-on-top window over the whole screen that never takes the foreground. Kill it to close. */
-function coverScreen() {
+async function coverScreen() {
   const script = String.raw`
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'public class SuperuseCover : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } }'
 $f = New-Object SuperuseCover
 $f.Text = 'superuse cover'; $f.TopMost = $true; $f.ShowInTaskbar = $false; $f.WindowState = 'Maximized'
 [System.Windows.Forms.Application]::Run($f)`;
-  return spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(script)], { stdio: "ignore" });
+  return spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-EncodedCommand", encode(script)], { stdio: "ignore", env: await desktopSpawnEnv() });
 }
 
 /** Bind the window's page, count its tabs and read it, in one `js` call. */
@@ -160,9 +160,11 @@ async function bind(s: Session, code: string) {
   const before = driverCalls(s.trace).length;
   const { result, ms } = await s.client.call("js", { code }, 120_000);
   const text = textOf(result);
-  const bound = result.isError ? undefined : JSON.parse(text) as { tabs: number; read: number };
+  // The first line is the code's own result; the server's notes follow it.
+  const bound = result.isError ? undefined : JSON.parse(text.split("\n")[0]) as { tabs: number; read: number };
+  const notes = text.split("\n").slice(1).join(" ").slice(0, 200);
   const attach = driverCalls(s.trace).slice(before).filter((c) => c.driver === "browser_prepare");
-  return { ok: bound !== undefined && bound.tabs > 0 && bound.read > 0, ms: Math.round(ms), attach_ms: attach.map((c) => c.ms), error: bound ? undefined : text.split("\n")[0].slice(0, 200) };
+  return { ok: bound !== undefined && bound.tabs > 0 && bound.read > 0, ms: Math.round(ms), attach_ms: attach.map((c) => c.ms), notes, error: bound ? undefined : text.split("\n")[0].slice(0, 200) };
 }
 
 type Result = { case: Case; ok: boolean; detail: string; [more: string]: unknown };
@@ -174,18 +176,18 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
   // The cases that bind a page twice find its tab again by URL, so they need a page with one.
   const url = name === "typing" || name === "idle" || name === "restart" ? TYPING_URL : "about:blank";
   const { pid, win } = await openWindow(url);
-  let cover: ReturnType<typeof coverScreen> | undefined;
+  let cover: Awaited<ReturnType<typeof coverScreen>> | undefined;
   // In otherwindow `win` is the window used last: minimize it without activating the other one,
   // and attach through that other one.
   if (name === "minimized" || name === "otherwindow") await show(win.hwnd, "minimized");
   const attachTo = other?.hwnd ?? win.hwnd;
-  if (name === "covered") { cover = coverScreen(); await sleep(1500); }
+  if (name === "covered") { cover = await coverScreen(); await sleep(1500); }
   if (name === "typing") await activate(win.hwnd); else await activate(home);
   await sleep(500);
 
   const minimizedBefore = (await edgeWindows(pid)).filter((w) => w.minimized).map((w) => w.hwnd);
   await services(true);
-  const vars = name === "idle" ? { CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS: String(IDLE_S) } : {};
+  const vars: Record<string, string> = name === "idle" ? { CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS: String(IDLE_S) } : {};
   const sessions = await Promise.all((name === "parallel" ? ["a", "b", "c"] : ["a"]).map((s) => session(`${name}-${s}`, "msedge", vars)));
   const sampler = await Sampler.start(20);
   const mark = watch.mark();

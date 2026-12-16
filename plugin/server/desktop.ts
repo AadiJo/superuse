@@ -16,6 +16,7 @@ const SEARCH_MAX = 5_000; // the driver's walk budget for a query read (uia::DEF
 const SETTLE_AFTER_ACTION_MS = 2_000; // reads this soon after an action wait for the tree to stop changing
 const SETTLE_CAP_MS = 1_500;
 const SETTLE_POLL_MS = 100;
+const PAINT_AFTER_ACTION_MS = 250; // a screenshot is taken no sooner than this after an action, so the app has painted
 const SLEEP_CAP_MS = 300;
 const AUDIT = process.env.SUPERUSE_AUDIT ?? path.join(os.homedir(), ".local", "state", "superuse", "actions.jsonl");
 
@@ -205,6 +206,9 @@ class WindowTree {
   private rows = new Map<number, string>(); // number -> "[N] Role ..." in `snapshot`
   private readonly lastSeen = new Map<number, string>(); // every number handed out -> its latest row
   private shown = new Map<number, string>(); // rows of the last state() returned, for diff reads
+  /** The tree that two reads in a row agreed on, and the action it settled after (Desktop.actions).
+   *  A later read that returns this same tree is settled without a second read to confirm it. */
+  settled: { after: number; tree: string } | null = null;
 
   /** Renumber one full read (snapshot `snapshot`, the driver's Markdown) and return it. */
   update(snapshot: string, tree: string): string {
@@ -213,7 +217,12 @@ class WindowTree {
     lines.forEach((line, k) => {
       const m = line.match(ROW);
       if (!m) return;
-      const identity = identityOf(m[1].length, m[3]);
+      // A value with line breaks pushes the rest of the row (its id=) onto later lines. Reading
+      // only the first line keyed a text box by its label while its value had several lines and by
+      // its id after, so setting a one-line value renumbered it.
+      let whole = m[3];
+      for (let j = k + 1; j < lines.length && !ANY_ROW.test(lines[j]); j++) whole += `\n${lines[j]}`;
+      const identity = identityOf(m[1].length, whole);
       groups.set(identity, [...(groups.get(identity) ?? []), k]);
     });
     const numbers = new Map<number, number>(); // line number -> element number
@@ -262,12 +271,15 @@ class WindowTree {
 /** An actionable row of the driver's Markdown: indentation, the driver's index, the rest. `s`: a
  *  value with Windows line breaks leaves a \r on the row's first line, which `.` won't match. */
 const ROW = /^(\s*)- \[(\d+)\] (.*)$/s;
+/** The start of any row, actionable or not. Other lines continue the row above them. */
+const ANY_ROW = /^\s*- /;
 
 /** The driver's row identity (superuse-core window_state_view.rs identity_of): depth, role, and
- *  automation id or else the quoted label right after the role. Values change, so they're left out. */
+ *  automation id or else the quoted label right after the role. Values change, so they're left out,
+ *  and an "id=" inside a quoted label or value isn't the row's id. */
 function identityOf(indent: number, rest: string): string {
   const role = rest.split(/\s/, 1)[0];
-  const id = rest.match(/\bid=([^\s\]]+)/)?.[1];
+  const id = rest.replace(/"[^"]*"/g, '""').match(/\bid=([^\s\]]+)/)?.[1];
   const label = rest.slice(role.length).trimStart().match(/^"([^"]*)"/)?.[1];
   return `${indent}|${role}|${id ?? label ?? ""}`;
 }
@@ -277,6 +289,8 @@ function identityOf(indent: number, rest: string): string {
 export class Desktop {
   out: RunOutput = { images: [], notes: new Set() };
   private lastActionAt = 0;
+  /** How many actions this session has sent. Names the latest action for WindowTree.settled. */
+  actions = 0;
   private readonly trees = new Map<number, WindowTree>(); // by window id, so rebinding keeps them
   private readonly bindings = new Map<number, Promise<Win>>();
   private readonly pages = new Map<number, Promise<Page>>();
@@ -298,8 +312,10 @@ export class Desktop {
 
   beginRun() { this.out = { images: [], notes: new Set() }; }
   note(text: string) { this.out.notes.add(text); }
-  markAction() { this.lastActionAt = Date.now(); }
-  get recentlyActed() { return Date.now() - this.lastActionAt < SETTLE_AFTER_ACTION_MS; }
+  markAction() { this.lastActionAt = Date.now(); this.actions++; }
+  get recentlyActed() { return this.sinceAction < SETTLE_AFTER_ACTION_MS; }
+  /** Milliseconds since the last action finished. */
+  get sinceAction() { return Date.now() - this.lastActionAt; }
 
   /** What this session knows about a window's tree: its latest snapshot and element numbers. */
   tree(windowId: number): WindowTree {
@@ -500,15 +516,24 @@ export class Desktop {
     return rows;
   }
 
+  /** The first window matching `q`. Right after an action a miss is looked up again until the
+   *  window shows or the settle cap passes: a dialog the action opened can take longer to appear
+   *  than the action took to return, and binding it used to fail with "no window matches". */
   private async findWindow(q: WindowQuery): Promise<Win> {
-    const all = await this.listWindows();
-    const hit = all.find((w) => this.approved(w) && matches(w, q));
-    if (hit) return this.makeWindow(hit);
-    // Unapproved apps match on identity only, never on titles, then ask the user.
-    const cand = all.find((w) => !this.approved(w) && matchesApp(w, q));
-    if (cand) {
-      await this.policy.requireApp(appOf(cand), cand.title);
-      return this.makeWindow(cand);
+    const end = Date.now() + (this.recentlyActed ? SETTLE_CAP_MS : 0);
+    let all = await this.listWindows();
+    for (;;) {
+      const hit = all.find((w) => this.approved(w) && matches(w, q));
+      if (hit) return this.makeWindow(hit);
+      // Unapproved apps match on identity only, never on titles, then ask the user.
+      const cand = all.find((w) => !this.approved(w) && matchesApp(w, q));
+      if (cand) {
+        await this.policy.requireApp(appOf(cand), cand.title);
+        return this.makeWindow(cand);
+      }
+      if (Date.now() >= end) break;
+      await sleep(SETTLE_POLL_MS);
+      all = await this.listWindows();
     }
     const ok = all.filter((w) => this.approved(w)).map((w) => `${appOf(w).label} "${w.title ?? ""}"`);
     const others = [...new Set(all.filter((w) => !this.approved(w)).map((w) => appOf(w).label))];
@@ -608,19 +633,27 @@ class Win {
    *  on a window's first read, it re-reads until two reads match (UI settled), so model code never
    *  needs to sleep. Chromium (browsers, Electron apps) builds a page's tree only once a UIA client
    *  connects: the first read of a cold Edge window returned its own chrome, 20 rows, and the next
-   *  read 0.1 s later all 141. */
+   *  read 0.1 s later all 141.
+   *
+   *  The window settles once per action. A later read that returns the tree the reads already
+   *  agreed on is the third to match, so it returns at once; find() after find() used to pay for a
+   *  second read and the pause before it every time. A read that differs settles again. */
   async state(opts: StateOpts = {}): Promise<string> {
     const readOpts = { max: opts.max, screenshot: opts.screenshot, search: !!opts.query };
     const first = this.tree.snapshot === null;
     let cur = await this.read(readOpts);
-    if (first || this.d.recentlyActed) {
+    const known = this.tree.settled;
+    const settled = known?.after === this.d.actions && known.tree === cur.tree;
+    if ((first || this.d.recentlyActed) && !settled) {
       const end = Date.now() + SETTLE_CAP_MS;
       while (Date.now() < end) {
         await sleep(SETTLE_POLL_MS);
         const next = await this.read({ ...readOpts, screenshot: false });
         const stable = next.tree === cur.tree;
         cur = opts.screenshot ? { ...next, r: cur.r } : next;
-        if (stable) break;
+        if (!stable) continue;
+        this.tree.settled = { after: this.d.actions, tree: cur.tree };
+        break;
       }
       if (opts.screenshot) cur = await this.read(readOpts); // fresh frame bound to the final snapshot
     }
@@ -785,7 +818,10 @@ class Win {
   async screenshot() { await this.frame(true); }
 
   private async frame(show: boolean) {
-    if (this.d.recentlyActed) await sleep(250);
+    // Give the app time to paint what the last action changed, counted from that action: a
+    // screenshot that follows a settled read has already waited.
+    const paintMs = PAINT_AFTER_ACTION_MS - this.d.sinceAction;
+    if (paintMs > 0) await sleep(paintMs);
     const r = await this.d.driver.call("get_window_state", { pid: this.pid, window_id: this.id, include_accessibility_tree: false, include_screenshot: true, max_image_dimension: SHOT_MAX });
     if (r.isError) fail(r, "screenshot");
     this.hasFrame = true;

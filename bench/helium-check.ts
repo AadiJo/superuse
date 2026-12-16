@@ -25,7 +25,7 @@ import { parseArgs } from "node:util";
 import { McpClient, textOf, type Structured } from "./mcp-client.ts";
 import type { ClaudeEvent } from "./run.ts";
 import { FORM_HTML } from "./tasks.ts";
-import { listWindows, ps, Sampler, timestamp, WIN_TYPES, type Win } from "./win.ts";
+import { desktopSpawnEnv, listWindows, ps, Sampler, timestamp, WIN_TYPES, type Win } from "./win.ts";
 
 const REPO = path.dirname(import.meta.dirname);
 const OUT = path.join(REPO, "bench", "out");
@@ -83,7 +83,7 @@ async function cleanup(): Promise<string[]> {
     await ps(WIN_TYPES + prompts.map((w) => `[void][SuperuseW]::PostMessage([IntPtr]${w.hwnd},0x0010,[IntPtr]::Zero,[IntPtr]::Zero)\n`).join(""));
     done.push(`denied ${prompts.length} prompt(s)`);
   }
-  await using c = await McpClient.start([path.join(REPO, "plugin/driver/superuse-driver.exe"), "mcp"], { env: { DO_NOT_TRACK: "1", WSLENV: "DO_NOT_TRACK" } });
+  await using c = await McpClient.start([path.join(REPO, "plugin/driver/superuse-driver.exe"), "mcp"], { env: { ...(await desktopSpawnEnv()), DO_NOT_TRACK: "1", WSLENV: "DO_NOT_TRACK" } });
   const indent = (line: string) => line.length - line.trimStart().length;
   for (const w of await heliumWindows()) {
     for (let i = 0; i < 5; i++) {

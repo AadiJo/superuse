@@ -464,3 +464,53 @@ Plugin changes (`plugin/server`): `browserService()` names the pipe after the dr
 - The service is a Windows process started through WSL interop, detached from the server. Killing its `/init` stub in WSL ends it.
 - Windows keeps running the old image of the exe while a process started from that path is alive. A service started right after an update can run the previous build until the old drivers exit.
 - Installs need `--build` until a maintainer publishes a driver release with this change.
+
+## The browser's prompt, answered wherever it shows
+
+The owner's report: "I always have to hit Allow in my browser multiple times for it to attach and it never works." Their logs had 18 attaches that failed with `browser consent did not settle within its bounded attempt`, each taking 5 to 17 s.
+
+What was wrong, each reproduced:
+
+- **One press, taken as proof.** Chromium ignores a press on a dialog button that comes within the system double-click time (500 ms) of the dialog showing. It gives no sign that it did. The handler started looking 500 ms after the dial, pressed Allow once and reported Accepted. That worked only when the prompt showed within about 50 ms of the dial. On the user's Helium a press 251 ms after the prompt showed left it open, and a second press 678 ms later closed it. A swallowed press cost a 10 s wait on the dial, then a second dial with a second prompt, then a refusal.
+- **The prompt was looked for in one window.** Chromium shows it on the window its user activated last. The handler read the accessibility tree of the window being attached. With the last-used window minimized and another one attached, `bench/browser-prompt.ts otherwindow` on `main` fails after 4.3 s and leaves the prompt open.
+- **A prompt outlives its connection.** Dropping the dial leaves the prompt on screen (still there 6 s later), a second dial stacks a second one, and two prompts cannot be told apart, so every later attach refused. The cleanup only looked at the attached window.
+
+What the handler does now (`browser_consent_ui.rs`, `prepare.rs`):
+
+- It lists the browser process's dialogs (visible top-level windows owned by another window of the process) every 25 ms, starting 25 ms after the dial, and reads each dialog's own tree: a dozen nodes whatever page is open. The matcher's rules are unchanged; it gained a second root, `TreeRoot::Dialog`, because rooted at its own window the prompt pane is the root. Edge 159 uses the pane layout and Helium 158 the window layout.
+- It presses Allow as soon as the prompt reads (Edge takes that press), and again once the double-click time plus 50 ms has passed if the prompt is still open, on the button it already matched: its own press moves the focus onto Allow, which a fresh match reads as a contradiction. Accepted means the prompt's window closed.
+- One attach at a time dials a browser (the reconnect gate). Before it dials it closes any prompt already open, and after a failed dial it closes every prompt of the process.
+- The desktop state is read before the setup step and covers every minimized window of the browser, so the window the prompt restored is minimized again.
+
+Other fixes in the same change:
+
+- `live_top_level_url` waits up to 5 s for a new tab's first page to commit. A read right after `browser_open_tab` refused with "the live top-level browser origin could not be proven" (20 in the logs).
+- Its `Page.getFrameTree` gets a 5 s limit (`CdpConnection::call_within`). A page whose renderer never answers hung for 20 s, the client's own limit, which the logs show as `Page.getFrameTree timed out` (8) and `get_browser_state got no reply in 20s`. It now refuses as "the tab's page is not responding".
+- A refusal from the proof before a page call leads its message with its code. The dispatcher reports all of them as `authorization_host_failed`, which hid a dropped binding from the plugin.
+- `window_candidates` asks for every tab's window at once and reads bounds once per window, and reads the list again when a tab closes during the read (two of three parallel soak cycles failed on that on `main`).
+- `apply_page_occlusion` tested every laid-out node against every node in the viewport, DOM walk first. It now finds the positioned, painted boxes once. A read of a page with 2,600 elements went from 740 to 950 ms down to 330 to 520 ms.
+- `CUA_LOG=browser.cdp=trace` prints every DevTools call with its time, and `browser.consent=debug` the handler's presses.
+- The plugin's shared browser service now lives 8 hours after its last session, not 10 minutes. Idle, it holds 42 MB and uses no CPU.
+
+Results, on the user's Helium unless noted:
+
+| | `main` | this change |
+| --- | --- | --- |
+| Soak (`bench/browser-attach.ts --soak`) | 9 cycles: 0 attach failures, 2 cycles failed in page calls | 36 cycles, 60 attaches: 0 failures, 24 prompts, 0 needed a person |
+| `w.page()` when the browser asks, median | 2509 ms | 1042 ms |
+| `w.page()` when it does not | 1955 ms | 99 ms |
+| Prompt on screen, median | 533 ms | 627 ms |
+| Edge: prompt on a window the attach did not name | fails after 4.3 s, prompt left open | 118 ms |
+| Edge: attach, window behind / minimized / covered | 549 / 599 / 543 ms | 83 / 144 / 85 ms |
+| Edge: page handle after an idle session or a browser restart | fails | reads again, 30 ms / 1.9 s |
+| Edge: read of a page that never answers | fails after 23.8 s | refused after 7.2 s |
+
+### Limits
+
+- Chromium's press guard sets a floor of about 0.6 s for a prompt in Chrome and Helium. The prompt is up about 90 ms longer than on `main`'s best case, where the one press happened to land just after the guard.
+- While the prompt is up it has the keyboard. In Edge (about 50 ms) 40 keys typed at 50 ms intervals all reached the page. In Chromium the window is 0.6 s, and this was not measured there, because it means typing into the user's own browser.
+- A prompt on a window on another virtual desktop or another monitor was not tested. The handler lists windows on every desktop, and reading a dialog there should work the same, but nothing here proved it.
+- The dial gate is per driver process. Two different driver builds attaching to one browser at the same moment can still see each other's prompt.
+- A prompt that takes longer than 3.5 s to show fails the attach. The prompt is then closed.
+- With the browser's debugging switch off, the driver turns it on through `chrome://inspect`. In Edge that took 1.0 s and now gives the foreground back. It fails on a minimized window ("did not expose a stable native tab topology"), and the logged `setup page did not become ready` (6) is the same flow failing. It was not reproduced with that message.
+- After a dropped binding the plugin binds the page again by URL. A tab the driver no longer knows this session opened cannot be closed with `p.close()` afterwards.

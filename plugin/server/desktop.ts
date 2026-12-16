@@ -286,6 +286,11 @@ function identityOf(indent: number, rest: string): string {
 
 // --- Desktop: windows, binding, dispatch ---
 
+/** A page call the driver refused because its binding is gone, not because of what it asked.
+ *  The code is the refusal's own, or leads the message when the driver's proof before a call
+ *  refused. A stale ref has another code and is the model's to fix with a new read. */
+const DROPPED_BINDING = /\b(browser_binding_stale|browser_consent_required)\b/;
+
 export class Desktop {
   out: RunOutput = { images: [], notes: new Set() };
   private lastActionAt = 0;
@@ -362,9 +367,25 @@ export class Desktop {
     throw new Error(`unknown window method ${method.slice(2)}`);
   }
 
+  /** Run a page method. The driver drops a page's binding when it ends an idle session, when the
+   *  browser service or the browser restarts, and when a grant expires. It then refuses the call
+   *  before sending anything, so the page is bound again and the call runs once more. */
   private async dispatchPage(name: string, args: unknown[]): Promise<unknown> {
-    const p = await this.boundPage(args[0]);
-    const [a, b, c] = args.slice(1);
+    const [hid, ...rest] = args;
+    const p = await this.boundPage(hid);
+    try {
+      return await this.pageCall(p, name, rest);
+    } catch (e) {
+      if (typeof hid !== "number" || !(e instanceof Error) || !DROPPED_BINDING.test(e.message)) throw e;
+      const again = this.rebindPage(p);
+      this.pages.set(hid, again);
+      const page = await again;
+      this.note("the browser had dropped this page's binding, so it was bound again; refs from earlier reads are stale");
+      return this.pageCall(page, name, rest);
+    }
+  }
+
+  private async pageCall(p: Page, name: string, [a, b, c]: unknown[]): Promise<unknown> {
     switch (name) {
       case "read": return p.read(pageReadOpts(a));
       case "find": return p.find(str(a, "find"), optStr(b, "find role"));
@@ -387,6 +408,34 @@ export class Desktop {
     throw new Error(`unknown page method ${name}`);
   }
 
+  /** Bind `old`'s tab again, as a new Page. The tab is found by its URL, so a call never moves to
+   *  another page: under "browsers": "tab" a tab this session did not open must also still be the
+   *  selected one. If the browser restarted, its windows are new, and the page binds through the
+   *  same app's window with the same title, or else its front one. */
+  private async rebindPage(old: Page): Promise<Page> {
+    const opened = this.opened.has(old);
+    let win = old.win;
+    let bound = await this.browserBind(win).catch(() => undefined);
+    if (!bound) {
+      const same = (await this.listAllWindows()).filter((w) => appOf(w).key === old.win.app.key && this.approved(w));
+      const next = same.find((w) => w.title === old.win.title)
+        ?? same.reduce<DriverWindow | undefined>((x, y) => ((y.z_index ?? -1) > (x?.z_index ?? -1) ? y : x), undefined);
+      if (!next) throw new Error("the browser window this page was bound through is gone; bind a window again with desktop.window()");
+      win = this.makeWindow(next);
+      bound = await this.browserBind(win);
+    }
+    const { url } = old.info();
+    const reachable = opened || !this.tabScoped ? bound.tabs : bound.tabs.filter((t) => t.active === true);
+    const tab = reachable.find((t) => t.url === url);
+    if (!tab) throw new Error("the browser dropped this page's binding and its tab can't be found again by URL; bind a page again with w.page()");
+    const page = new Page(this, win, bound.target, tab, opened);
+    if (opened) {
+      this.opened.delete(old);
+      this.opened.add(page);
+    }
+    return page;
+  }
+
   private async bindPage(hid: unknown, make: () => Promise<Page>): Promise<PageInfo> {
     if (typeof hid !== "number") throw new Error("internal: bad page handle");
     const p = make();
@@ -404,41 +453,27 @@ export class Desktop {
 
   /** Bind the browser behind window `w` over DevTools. The driver's grant on a browser covers one
    *  of its windows at a time: without a grant it refuses the bind with browser_consent_required,
-   *  and with a grant for another window with browser_binding_stale. Either way this attaches and
-   *  binds again.
+   *  and with a grant for another window with browser_binding_stale. Either way this attaches `w`
+   *  and binds again.
    *
-   *  Attaching goes through the browser's front window first. If the browser service has no
-   *  connection to that browser yet, it opens one, and the browser shows "Allow remote debugging?"
-   *  in the window the user activated last; the driver answers that prompt only inside the window
-   *  it prepares. With the connection open, moving the grant to `w` shows no prompt, and pages
-   *  bound through other windows keep working. If `w` can't take the grant, the page binds through
-   *  the front window instead. */
+   *  If the browser service has no connection to that browser yet, attaching opens one, and the
+   *  browser shows "Allow remote debugging?" on the window the user activated last. The driver
+   *  answers that prompt on whichever window shows it. With the connection open, attaching another
+   *  window shows no prompt, and pages bound through other windows keep working. */
   async browserBind(w: Win): Promise<{ target: string; tabs: BrowserTab[]; win: Win }> {
     if (this.policy.browsers === "off") {
       throw new Error(`web pages are reached over the browser's DevTools, which is off. Set "browsers": "tab" in ${this.policy.file}, or use this window's accessibility tree (w.state, w.setValue, w.click).`);
     }
-    const bind = (x: { pid: number; id: number }) => this.browser.call("get_browser_state", { pid: x.pid, window_id: x.id });
-    const attach = (x: { pid: number; id: number }) => this.browser.call("browser_prepare", { pid: x.pid, window_id: x.id, strategy: { kind: "existing_profile" } });
-    let via = w;
-    let r = await bind(w);
+    const bind = () => this.browser.call("get_browser_state", { pid: w.pid, window_id: w.id });
+    let r = await bind();
     if (r.data.refusal?.code === "browser_consent_required" || r.data.refusal?.code === "browser_binding_stale") {
-      const front = await this.frontWindowOf(w);
-      const prep = await attach(front);
+      const prep = await this.browser.call("browser_prepare", { pid: w.pid, window_id: w.id, strategy: { kind: "existing_profile" } });
       if (prep.data.status !== "ok") browserFail(prep, "attaching to the browser");
-      if (front.id !== w.id && (await attach(w)).data.status !== "ok") via = front;
-      r = await bind(via);
+      r = await bind();
     }
     if (r.data.status !== "ok" || !r.data.target_id) browserFail(r, "binding the browser");
     if (r.data.mutation_allowed === false) throw new Error("the browser window is bound read-only (its tab couldn't be matched exactly); bind the window again");
-    if (via !== w) this.note(`bound the browser through its most recently used window, "${via.title}"`);
-    return { target: r.data.target_id, tabs: r.data.tabs ?? [], win: via };
-  }
-
-  /** The front-most normal window of `w`'s process: the window the user activated last. */
-  private async frontWindowOf(w: Win): Promise<Win> {
-    const mine = (await this.listAllWindows()).filter((x) => x.pid === w.pid && x.title && !/remote debugging/i.test(x.title));
-    const front = mine.reduce<DriverWindow | undefined>((a, b) => ((b.z_index ?? -1) > (a?.z_index ?? -1) ? b : a), undefined);
-    return front && front.window_id !== w.id ? this.makeWindow(front) : w;
+    return { target: r.data.target_id, tabs: r.data.tabs ?? [], win: w };
   }
 
   /** Whether pages reach only the selected tab and the tabs this session opened. */

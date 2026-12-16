@@ -222,9 +222,11 @@ impl BrowserConsentAction {
 /// The parts of the user's desktop a browser connection prompt disturbs: the browser restores a
 /// minimized window to show the prompt, the prompt takes the foreground, and closing it activates
 /// the browser window.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopState {
-    pub minimized: bool,
+    /// The browser's windows that were minimized. The prompt shows on the window the user
+    /// activated last, which need not be the one being attached.
+    pub minimized: Vec<u64>,
     /// The native window that had the foreground, if any.
     pub foreground: Option<u64>,
 }
@@ -502,10 +504,11 @@ pub trait BrowserPlatform: Send + Sync {
         error
     }
 
-    /// Deny every connection prompt still open on the browser window, after preparation abandons a
-    /// connection attempt. Its prompt can no longer connect anything, and while it stays open
-    /// (hidden, once a minimized window is minimized again) every later attempt finds more than one
-    /// prompt and refuses. Closing a prompt must never allow it.
+    /// Deny every connection prompt the browser process shows, on any of its windows. Preparation
+    /// calls this before it dials and after it abandons a dial. A prompt outlives the connection
+    /// that raised it and can no longer connect anything, and while it stays open (hidden, once a
+    /// minimized window is minimized again) the next attempt finds more than one prompt and
+    /// refuses. Closing a prompt must never allow it.
     async fn deny_open_consent_prompts(&self, _pid: i64, _window_id: u64) {}
 
     /// Read the desktop state a connection prompt can disturb. Existing-profile preparation calls
@@ -515,8 +518,8 @@ pub trait BrowserPlatform: Send + Sync {
     }
 
     /// Undo what a connection prompt changed, once it is answered or the connection failed:
-    /// minimize the window again without activating anything, and hand the foreground back to the
-    /// user's window if the browser still holds it. Best effort.
+    /// minimize again, without activating anything, the browser windows that were minimized, and
+    /// hand the foreground back to the user's window if the browser still holds it. Best effort.
     async fn restore_desktop_state(&self, _window_id: u64, _before: DesktopState) {}
 
     /// Handle one pending browser-owned connection prompt. Implementations

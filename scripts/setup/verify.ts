@@ -17,6 +17,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { McpClient, textOf } from "../../bench/mcp-client.ts";
 import { ps } from "../../bench/win.ts";
 import { NoDesktopSession, reachDesktop } from "../../plugin/server/desktop-session.ts";
@@ -71,8 +72,22 @@ export async function checkServer(driver?: string): Promise<Check> {
 /** PowerShell single-quoted string. */
 const q = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
+/** Delete a folder on the Windows drive. Windows keeps a file that was just in use locked for a
+ *  moment (a process still closing, a virus scan), and a delete fails on a locked file: try again
+ *  for two seconds. */
+async function removeDir(dir: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.rmSync(dir, { recursive: true, force: true });
+    } catch (e) {
+      if (attempt === 10) throw e;
+      await sleep(200);
+    }
+  }
+}
+
 /** Build TestPad into a fresh %TEMP% folder, open notes.txt ("before") in it, and run `use`. Then
- *  close that TestPad, and only it, and delete the folder. */
+ *  close that TestPad, and only it, wait until it is gone, and delete the folder. */
 export async function withTestPad<T>(use: (t: { pid: number; file: string }) => Promise<T>): Promise<T> {
   const temp = windowsDir("TEMP");
   if (!temp) throw new Error("couldn't read %TEMP% through WSL interop");
@@ -87,8 +102,9 @@ export async function withTestPad<T>(use: (t: { pid: number; file: string }) => 
     pid = Number((await ps(`(Start-Process -PassThru ${q(`${win}\\TestPad.exe`)} -ArgumentList ${q(`"${win}\\notes.txt"`)}).Id`)).trim());
     return await use({ pid, file: path.join(dir, "notes.txt") });
   } finally {
-    if (pid) await ps(`Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`);
-    fs.rmSync(dir, { recursive: true, force: true });
+    // TestPad.exe stays locked until its process has fully exited, which Stop-Process doesn't wait for.
+    if (pid) await ps(`Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue; Wait-Process -Id ${pid} -Timeout 10 -ErrorAction SilentlyContinue`);
+    await removeDir(dir);
   }
 }
 

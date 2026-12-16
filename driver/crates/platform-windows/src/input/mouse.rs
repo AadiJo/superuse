@@ -98,20 +98,33 @@ pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Resu
 
 /// Post a click at **screen** coordinates, resolving the deepest child of
 /// `root_hwnd` at that point.  Call this when you already have screen coords.
+///
+/// One left click on a classic message-loop window (`uia::activate`) goes out
+/// back to back, as [`post_left_click_screen_now`] sends it: the press delay
+/// and the foreground watch below are for hosts that can take the foreground
+/// from a click handler, and cost a classic window 85 ms per click for nothing.
 pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str) -> Result<()> {
     let root_hwnd = HWND(root as *mut _);
     let screen_pt = POINT { x: sx, y: sy };
     let (target, client) = deepest_child(root_hwnd, screen_pt);
+    if count == 1 && button == "left" && crate::uia::activate::is_classic_window(target.0 as u64) {
+        return post_left_click_now_on(target, client);
+    }
     post_click_on(target, client.x, client.y, count, button)
 }
 
 /// Post one left click (move, down, up) at **screen** coordinates to the
 /// deepest child of `root` there, back to back. For classic message-loop
 /// windows (see `uia::activate`): they handle the queued messages in order, so
-/// [`post_click_screen`]'s press delay and its foreground watch for WebView
+/// [`post_click_on`]'s press delay and its foreground watch for WebView
 /// hosts only add latency.
 pub fn post_left_click_screen_now(root: u64, sx: i32, sy: i32) -> Result<()> {
     let (target, client) = deepest_child(HWND(root as *mut _), POINT { x: sx, y: sy });
+    post_left_click_now_on(target, client)
+}
+
+/// [`post_left_click_screen_now`] on `target` itself, at its client point.
+fn post_left_click_now_on(target: HWND, client: POINT) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
         anyhow::bail!(msg);
     }

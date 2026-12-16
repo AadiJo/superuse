@@ -109,11 +109,26 @@ function fail(r: DriverResult, what: string): never {
   throw new Error(`${what} failed: ${msg}`);
 }
 
-/** Read refusals that pass by themselves. A tab that is still loading has no document, so the driver
- *  can't prove which site it is reading: the first read after newTab(), go() or a click that
- *  navigates is refused. A read racing a re-render can lose its frame. */
-const LOADING = /live top-level browser (origin|document)|frameId is not found/i;
+/** Refusals that pass by themselves. A tab that is still loading has no document, so the driver
+ *  can't prove which site it is on, and refuses every read and action there before it sends
+ *  anything: the first call after newTab(), go() or a click that navigates. A read racing a
+ *  re-render can also lose its frame. Page calls wait these out for up to LOADING_WAIT_MS. */
+const NO_DOCUMENT = /live top-level browser (origin|document)/i;
+const LOST_FRAME = /frameId is not found/i;
 const LOADING_WAIT_MS = 5_000;
+
+const refusalText = (r: DriverResult) => r.data.refusal?.message ?? r.data.error?.hint ?? r.text;
+const refused = (r: DriverResult) => r.data.status === "refused" || r.data.effect === "refused";
+
+/** Call a browser tool, and again every 250 ms while it is refused for a reason in `passing`. */
+async function settled(send: () => Promise<DriverResult>, passing: RegExp[], until: number): Promise<DriverResult> {
+  let r = await send();
+  while (refused(r) && passing.some((re) => re.test(refusalText(r))) && Date.now() < until) {
+    await sleep(250);
+    r = await send();
+  }
+  return r;
+}
 
 /** A browser read or action the driver refused, with its code, e.g. "browser_ref_stale". */
 class BrowserRefusal extends Error {
@@ -127,7 +142,7 @@ function browserFail(r: DriverResult, what: string): never {
   const code = r.data.refusal?.code ?? r.data.error?.code ?? "";
   let msg = r.data.refusal?.message ?? r.data.error?.hint ?? r.text.slice(0, 400);
   if (/stale/.test(code)) msg += "\nHint: the page changed under this ref; read it again and use the refs it shows.";
-  if (LOADING.test(msg)) msg += "\nHint: the tab has no page yet: it is still loading, or the URL didn't load. Wait with p.waitFor(\"text\"), or check the URL with p.tabs().";
+  if (NO_DOCUMENT.test(msg)) msg += "\nHint: the tab has no page yet: it is still loading, or the URL didn't load. Wait with p.waitFor(\"text\"), or check the URL with p.tabs().";
   if (code === "browser_consent_required") msg += "\nHint: the browser didn't grant DevTools access; ask the user to allow it in the browser.";
   throw new BrowserRefusal(code, `${what} failed (${code || "error"}): ${msg}`);
 }
@@ -831,13 +846,12 @@ class Page {
   readonly win: Win;
   private readonly target: string;
   private readonly tab: string;
-  private readonly background: boolean; // not the tab showing in its window when it was bound
+  private readonly openedHere: boolean;
   private title: string;
   private url: string;
 
   constructor(d: Desktop, win: Win, target: string, tab: BrowserTab, openedHere: boolean) {
-    this.d = d; this.win = win; this.target = target; this.tab = tab.tab_id;
-    this.background = openedHere || tab.active === false;
+    this.d = d; this.win = win; this.target = target; this.tab = tab.tab_id; this.openedHere = openedHere;
     this.title = tab.title ?? ""; this.url = tab.url ?? "";
   }
 
@@ -845,9 +859,11 @@ class Page {
 
   /** Run one browser action tool on this tab. Throws unless the action fully went through: the driver
    *  wraps browser_* refusals in its action envelope (effect "refused"), and text cut short by a
-   *  page change comes back as effect "partial". */
+   *  page change comes back as effect "partial". An action on a tab that has no document yet (a
+   *  close() or go() straight after newTab()) waits for it. */
   private async act(tool: string, args: Args, onTab = true) {
-    const r = await this.d.browser.call(tool, { target_id: this.target, ...(onTab ? { tab_id: this.tab } : {}), ...args });
+    const send = () => this.d.browser.call(tool, { target_id: this.target, ...(onTab ? { tab_id: this.tab } : {}), ...args });
+    const r = await settled(send, [NO_DOCUMENT], Date.now() + LOADING_WAIT_MS);
     this.d.markAction();
     const failed = r.isError || r.data.status === "refused" || r.data.effect === "refused" || r.data.effect === "partial";
     audit({ tool, app: this.win.app.key, window: this.win.id, delivery: "devtools", effect: r.data.effect, ok: !failed });
@@ -856,17 +872,13 @@ class Page {
   }
 
   /** One snapshot of this tab from the driver, which then resolves this snapshot's refs only.
-   *  While the tab is loading (LOADING) it reads again, until `until`. */
+   *  While the tab is loading it reads again, until `until`. */
   private async snap(opts: { query?: string; screenshot?: boolean } = {}, until = Date.now() + LOADING_WAIT_MS): Promise<DriverResult> {
     this.missed = null;
     const take = () => this.d.browser.call("get_browser_state", {
       target_id: this.target, tab_id: this.tab, snapshot_format: "semantic_v2", query: opts.query, include_screenshot: opts.screenshot || undefined,
     });
-    let r = await take();
-    while (r.data.status === "refused" && LOADING.test(r.data.refusal?.message ?? "") && Date.now() < until) {
-      await sleep(250);
-      r = await take();
-    }
+    const r = await settled(take, [NO_DOCUMENT, LOST_FRAME], until);
     if (r.data.status === "refused" || r.isError) browserFail(r, "read");
     const { page = {}, refs = [], snapshot = {} } = r.data;
     this.title = page.title ?? this.title;
@@ -1037,10 +1049,9 @@ class Page {
   }
 
   /** Attach an image of the tab's viewport. Chromium doesn't paint a tab that isn't showing, so a
-   *  background tab (one opened with newTab, or bound by its title while another tab was selected)
-   *  has no image to capture; the capture would hang. */
+   *  background tab (one opened with newTab) has no image to capture; the capture would hang. */
   async screenshot() {
-    if (this.background) throw new Error("a background tab isn't painted, so it has no screenshot. Use p.read() for its content; screenshots work on the tab the user has selected.");
+    if (this.openedHere) throw new Error("a background tab isn't painted, so it has no screenshot. Use p.read() for its content; screenshots work on the tab the user has selected.");
     await this.read({ screenshot: true });
   }
 

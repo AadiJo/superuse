@@ -192,4 +192,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (msg.id === undefined) return; // notifications
   handle(msg).catch((e) => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } }));
+}).on("close", () => {
+  // The client closed stdin: it has exited or crashed, and nothing can be answered any more. A
+  // running driver or js call would keep this process alive, still acting on the desktop. Exiting
+  // closes the driver's stdin, which ends the driver.
+  process.exit(0);
 });

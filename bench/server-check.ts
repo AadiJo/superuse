@@ -8,8 +8,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { McpClient, textOf, type ElicitMode } from "./mcp-client.ts";
-import { timestamp } from "./win.ts";
+import { ps, timestamp } from "./win.ts";
 
 const REPO = path.dirname(import.meta.dirname);
 const SERVER = [path.join(REPO, "plugin/server/run.sh")]; // the launcher clients run, not main.ts directly
@@ -139,6 +140,35 @@ if (other) {
     check("malformed policy file isn't overwritten", readFileSync(policy, "utf8") === broken && r.text.includes("isn't valid JSON"), r.text);
     unlinkSync(policy);
   }
+}
+
+// A client that exits or crashes closes the server's stdin. A server that had started its driver
+// used to stay, driver and all, until something killed it. McpClient.close() closes stdin and
+// kills the server 10 s later, so a close that takes that long means the server didn't exit.
+{
+  const exe = (process.env.SUPERUSE_DRIVER ?? path.join(REPO, "plugin/driver/superuse-driver.exe")).replaceAll("/", "\\");
+  /** This checkout's window drivers running on Windows. */
+  const drivers = async () => Number((await ps(`@(Get-CimInstance Win32_Process -Filter "Name='superuse-driver.exe'" | Where-Object { $_.ExecutablePath -like '*${exe}' -and $_.CommandLine -notlike '*--socket*' }).Count`)).trim());
+  const closeMs = async (c: McpClient) => {
+    const started = performance.now();
+    await c.close();
+    return Math.round(performance.now() - started);
+  };
+
+  const idle = await server(base, "unsupported");
+  await js(idle, "return (await desktop.windows()).length"); // starts the driver
+  const running = await drivers();
+  let ms = await closeMs(idle);
+  check("the server exits when its client closes stdin", ms < 5000, `${ms} ms after stdin closed`);
+  await sleep(1000);
+  const left = await drivers();
+  check("its driver exits with it", running > 0 && left === running - 1, `${running} driver(s) while it ran, ${left} after`);
+
+  const busy = await server(base, "unsupported");
+  const call = busy.call("js", { code: "for (;;) await desktop.sleep(1000)" }).then(() => "the call returned", (e: Error) => e.message);
+  await sleep(1000);
+  ms = await closeMs(busy);
+  check("the server exits with a js call still running", ms < 5000 && (await call).includes("the server exited"), `${ms} ms after stdin closed; the call: ${(await call).slice(0, 80)}`);
 }
 
 const out = path.join(REPO, "bench", "out", `server-check-${timestamp()}.json`);

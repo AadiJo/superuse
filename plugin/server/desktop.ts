@@ -217,7 +217,12 @@ class WindowTree {
     lines.forEach((line, k) => {
       const m = line.match(ROW);
       if (!m) return;
-      const identity = identityOf(m[1].length, m[3]);
+      // A value with line breaks pushes the rest of the row (its id=) onto later lines. Reading
+      // only the first line keyed a text box by its label while its value had several lines and by
+      // its id after, so setting a one-line value renumbered it.
+      let whole = m[3];
+      for (let j = k + 1; j < lines.length && !ANY_ROW.test(lines[j]); j++) whole += `\n${lines[j]}`;
+      const identity = identityOf(m[1].length, whole);
       groups.set(identity, [...(groups.get(identity) ?? []), k]);
     });
     const numbers = new Map<number, number>(); // line number -> element number
@@ -266,12 +271,15 @@ class WindowTree {
 /** An actionable row of the driver's Markdown: indentation, the driver's index, the rest. `s`: a
  *  value with Windows line breaks leaves a \r on the row's first line, which `.` won't match. */
 const ROW = /^(\s*)- \[(\d+)\] (.*)$/s;
+/** The start of any row, actionable or not. Other lines continue the row above them. */
+const ANY_ROW = /^\s*- /;
 
 /** The driver's row identity (superuse-core window_state_view.rs identity_of): depth, role, and
- *  automation id or else the quoted label right after the role. Values change, so they're left out. */
+ *  automation id or else the quoted label right after the role. Values change, so they're left out,
+ *  and an "id=" inside a quoted label or value isn't the row's id. */
 function identityOf(indent: number, rest: string): string {
   const role = rest.split(/\s/, 1)[0];
-  const id = rest.match(/\bid=([^\s\]]+)/)?.[1];
+  const id = rest.replace(/"[^"]*"/g, '""').match(/\bid=([^\s\]]+)/)?.[1];
   const label = rest.slice(role.length).trimStart().match(/^"([^"]*)"/)?.[1];
   return `${indent}|${role}|${id ?? label ?? ""}`;
 }

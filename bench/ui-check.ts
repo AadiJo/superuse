@@ -108,6 +108,8 @@ await w.setValue(email, "x@example.com");`);
   },
   // TestPad's editor value spans lines ("first line\r\nsecond line..."). A row the renumbering
   // didn't recognize kept the driver's [0] while 0 went to another row, so setValue(editor) hit File.
+  // The row's id= sits after the value, on a later line: a one-line value then gave the editor a
+  // new identity and a new number, so the next action on it was refused.
   async multiline_value() {
     await killTestPad();
     await editAppendSetup();
@@ -115,7 +117,9 @@ await w.setValue(email, "x@example.com");`);
     const r = await js(c, `const w = await desktop.window("TestPad");
 const ed = await w.find("Text editor", "Edit");
 await w.setValue(ed, "replaced");
-return await w.state({query: "Text editor"});`);
+const rows = await w.state({query: "Text editor"});
+await w.click(ed);
+return rows;`);
     await killTestPad();
     check("a row whose value spans lines keeps its number", !r.error && r.text.includes('value="replaced"'), r.text);
   },

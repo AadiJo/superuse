@@ -55,6 +55,13 @@ const v = id => document.getElementById(id)?.value ?? '-';
 setInterval(() => document.title = 'Shift form name=' + v('name') + '|email=' + v('email') + '|note=' + v('note'), 100);
 </script>`;
 
+/** A form whose button adds a field 700 ms after the click, long after a read has settled. */
+const LATE_FORM = `<!doctype html><title>Late form</title><form><div id="top"></div>
+<label>Name <input id="name"></label>
+<button type="button" onclick="setTimeout(addNote, 700)">Add later</button></form><script>
+function addNote() { const l = document.createElement('label'); l.innerHTML = 'Note <input id="note">'; document.getElementById('top').appendChild(l); }
+</script>`;
+
 /** The title of the bench Edge window showing SHIFTING_FORM, a moment after the last input. */
 async function formTitle(): Promise<string> {
   await sleep(400);
@@ -123,6 +130,22 @@ return [before, await w.state({diff: true})];`);
     const [before, diff] = r.text.startsWith("[") ? JSON.parse(r.text) as string[] : ["", ""];
     const email = before.match(/\[(\d+)\] Edit "Email"/)?.[1];
     check("a diff read adds the new row and keeps old numbers", !r.error && /^\+ .*Edit "Note"/m.test(diff) && !!email && !new RegExp(`Edit "Email"`).test(diff) && before.includes(`[${email}] Edit "Email"`), diff);
+  },
+  // A window settles once per action: a later read that matches the settled tree returns without a
+  // second read. A read that differs must settle again and show the change, here a field the page
+  // adds 700 ms after the click, once the first read has settled on the tree without it.
+  async late_change() {
+    const hwnd = await edgePage("Late form", LATE_FORM);
+    await using c = await server();
+    const r = await js(c, `const w = await desktop.window({id: ${hwnd}});
+await w.click(await w.find("Add later", "Button"));
+const settled = await w.state();
+const same = await w.find("Name", "Edit");
+for (let k = 0; k < 3; k++) await desktop.sleep(300);
+const note = await w.find("Note", "Edit");
+return {early: /Edit "Note"/.test(settled), same, note};`);
+    const got = r.text.startsWith("{") ? JSON.parse(r.text) as { early: boolean; same: number | null; note: number | null } : null;
+    check("a change after the window settled shows in the next read", !r.error && !!got && !got.early && got.same !== null && got.note !== null, r.text);
   },
   // The driver searches up to 5,000 elements for a query, against 250 for a plain read. Reading the
   // whole tree to number it must keep that reach: find() of a field past element 250 found nothing.

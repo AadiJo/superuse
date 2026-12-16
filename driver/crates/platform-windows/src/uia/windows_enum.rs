@@ -1,10 +1,9 @@
-//! UIA-based enumeration of top-level windows.
+//! UIA lookup of top-level windows that `EnumWindows` leaves out.
 //!
-//! Walks the UI Automation tree from the desktop root and returns one entry
-//! per top-level interactable window. UIA surfaces modern containers (WebView2
-//! hosts, packaged-UWP frames, browser windows whose chrome lives inside a
-//! container HWND) with their real title and bounds — which `EnumWindows`
-//! either misses or returns with a misleading parent HWND.
+//! `EnumWindows` only walks the desktop band, so shell surfaces in other bands
+//! (Start, Search, the notification center) never show up in it. UI Automation
+//! exposes those as children of the desktop root, with their real title and
+//! bounds.
 //!
 //! The result is shape-compatible with `crate::win32::windows::WindowInfo`
 //! (returned as `WindowInfo` directly) so the existing pipeline that consumes
@@ -55,7 +54,7 @@ use crate::win32::windows::WindowInfo;
 /// same task, or a library on the same OS thread) picked a different
 /// apartment. Safe to ignore — COM is up either way.
 const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
-/// Desktop child enumeration: one wedged provider must not stall list_windows.
+/// Window lookup for list_windows: one wedged provider must not stall it.
 const DESKTOP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Subtree scans: keep the pre-existing interactive operation budget.
 const SUBTREE_OP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -198,21 +197,30 @@ fn get_uia() -> Option<IUIAutomation> {
     }
 }
 
-/// Enumerate top-level windows visible to UI Automation.
+/// The windows among `candidates` that UI Automation exposes as on-screen
+/// top-level windows.
 ///
-/// Returns one `WindowInfo` per non-offscreen child of the UIA desktop root
-/// whose `NativeWindowHandle` is non-null and resolves to a window with a
-/// non-empty title. Windows whose HWND is zero (pure UIA virtual elements,
-/// rare) are skipped because the rest of the driver pipeline keys off HWND.
+/// `candidates` are the top-level HWNDs `EnumWindows` left out (see
+/// `win32::windows::list_windows`). Each one is resolved on its own with
+/// `ElementFromHandle`, so a call costs a few provider calls for those
+/// windows, and nothing when there are none. Asking UIA for every child of the
+/// desktop root instead (`FindAll(TreeScope_Children)`) took 1.6 to 2 s on a
+/// desktop with 425 top-level windows, often ran into the deadline below, and
+/// returned 9 elements, none of which `EnumWindows` had missed.
 ///
-/// Returns an empty vec on any UIA failure — callers should treat UIA as a
-/// best-effort source and union with `EnumWindows`.
-pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
+/// A window is kept when its element isn't off-screen and it resolves to a
+/// window with a non-empty title. Returns an empty vec on any UIA failure —
+/// callers should treat UIA as a best-effort source and union with
+/// `EnumWindows`.
+pub fn top_level_windows_from_handles(candidates: Vec<u64>) -> Vec<WindowInfo> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     match run_uia_with_deadline(
-        "desktop enumeration",
+        "window lookup",
         DESKTOP_CALL_TIMEOUT,
         "Win32-only window list",
-        enumerate_top_level_windows_unbounded,
+        move || top_level_windows_from_handles_unbounded(&candidates),
     ) {
         Ok(windows) => windows,
         Err(UiaDeadlineError::Timeout | UiaDeadlineError::Busy | UiaDeadlineError::Unavailable) => {
@@ -221,55 +229,24 @@ pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
     }
 }
 
-fn enumerate_top_level_windows_unbounded() -> Vec<WindowInfo> {
+fn top_level_windows_from_handles_unbounded(candidates: &[u64]) -> Vec<WindowInfo> {
     // Keep this first so COM interfaces drop before CoUninitialize.
     let _com = ComInit::new();
-    let uia = match get_uia() {
-        Some(u) => u,
-        None => return Vec::new(),
+    let Some(uia) = get_uia() else {
+        return Vec::new();
     };
-
-    unsafe {
-        let root = match uia.GetRootElement() {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "GetRootElement failed: {e}");
-                return Vec::new();
-            }
-        };
-        let condition = match uia.CreateTrueCondition() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "CreateTrueCondition failed: {e}");
-                return Vec::new();
-            }
-        };
-        let children = match root.FindAll(TreeScope_Children, &condition) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(target: "uia_windows_enum", "FindAll(Children) failed: {e}");
-                return Vec::new();
-            }
-        };
-
-        let count = children.Length().unwrap_or(0);
-        let mut out: Vec<WindowInfo> = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let elem = match children.GetElement(i) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if let Some(info) = window_info_from_uia_element(&elem) {
-                out.push(info);
-            }
-        }
-        out
-    }
+    candidates
+        .iter()
+        .filter_map(|&hwnd| unsafe {
+            let elem = uia.ElementFromHandle(HWND(hwnd as *mut _)).ok()?;
+            window_info_from_uia_element(&elem)
+        })
+        .collect()
 }
 
-/// Exercise the real desktop enumeration call shape for `cua-driver doctor`
-/// without allowing health checks to bypass the process-wide single-flight
-/// bound used by window and interaction tools.
+/// Enumerate the desktop root's children for `cua-driver doctor`, without
+/// allowing health checks to bypass the process-wide single-flight bound used
+/// by window and interaction tools.
 pub(crate) fn probe_desktop_availability() -> Result<(), String> {
     match run_uia_with_deadline(
         "health probe",
@@ -916,7 +893,7 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
     }
 }
 
-/// Build a `WindowInfo` from a single UIA child element of the desktop root.
+/// Build a `WindowInfo` from the UIA element of one top-level window.
 /// Returns `None` if the element doesn't correspond to a real, on-screen,
 /// non-empty-titled HWND.
 unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<WindowInfo> {
@@ -961,8 +938,8 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     }
 
     if prefer_win32_bounds {
-        // The element came from this process's UIA desktop root, which already
-        // constrains it to the caller's desktop and session. For the exceptional
+        // The element came from a window of the caller's own desktop and
+        // session (`FindWindowExW` walks no other). For the exceptional
         // Win32 path, also require an explicitly on-screen, capturable window.
         if is_offscreen != Some(false)
             || !IsWindowVisible(hwnd).as_bool()

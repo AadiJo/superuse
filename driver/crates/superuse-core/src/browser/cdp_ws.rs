@@ -360,6 +360,20 @@ impl CdpConnection {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
+        self.call_within(session_id, method, params, CALL_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::call`] with the caller's own limit on the wait for a reply. A command the page's
+    /// renderer answers gets none while that page is busy, crashed or unloaded, and the default
+    /// limit is as long as the driver's client waits for the whole tool call.
+    pub async fn call_within(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> anyhow::Result<Value> {
         let policy = self.method_policy();
         if !policy.allows(method) {
             anyhow::bail!(
@@ -394,7 +408,7 @@ impl CdpConnection {
         }
 
         let sent_at = std::time::Instant::now();
-        let reply = tokio::time::timeout(CALL_TIMEOUT, rx).await;
+        let reply = tokio::time::timeout(limit, rx).await;
         // CUA_LOG=browser.cdp=trace prints every DevTools call with its time: where a slow page
         // read or bind spends it. Method names only, never arguments or results.
         tracing::trace!(
@@ -406,7 +420,7 @@ impl CdpConnection {
         match reply {
             Err(_) => {
                 self.demux.pending.lock().unwrap().remove(&id);
-                anyhow::bail!("CDP {method} timed out after {CALL_TIMEOUT:?}")
+                anyhow::bail!("CDP {method} timed out after {limit:?}")
             }
             Ok(Err(_)) => anyhow::bail!("CDP socket closed during {method}"),
             Ok(Ok(CallOutcome::Result(v))) => Ok(v),

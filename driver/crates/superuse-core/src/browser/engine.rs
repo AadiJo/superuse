@@ -1716,13 +1716,28 @@ impl BrowserEngine {
         cdp_session: &str,
     ) -> Result<String, BrowserRefusal> {
         const FIRST_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        // This is the first command of a page call that the page's own renderer answers. One
+        // that is busy, crashed or unloaded by the browser never does.
+        const RENDERER_REPLY_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
         let deadline = tokio::time::Instant::now() + FIRST_COMMIT_WAIT;
         loop {
             let frame_tree = conn
-                .call(Some(cdp_session), "Page.getFrameTree", json!({}))
+                .call_within(
+                    Some(cdp_session),
+                    "Page.getFrameTree",
+                    json!({}),
+                    RENDERER_REPLY_LIMIT,
+                )
                 .await
                 .map_err(|error| {
-                    route_err("could not prove the live top-level browser document", error)
+                    if error.to_string().contains("timed out after") {
+                        refuse(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            "the tab's page is not responding: it is busy, has crashed, or the browser unloaded it. Select the tab in the browser, or open its URL in a new tab",
+                        )
+                    } else {
+                        route_err("could not prove the live top-level browser document", error)
+                    }
                 })?;
             let url = frame_tree
                 .pointer("/frameTree/frame/url")

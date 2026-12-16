@@ -163,8 +163,9 @@ const openCode = (url: string) => `const rows = (await desktop.windows()).filter
 let failure = new Error("no browser window matches");
 for (const row of rows) {
   try {
+    const w = await desktop.window({pid: row.pid, id: row.id});
     const t0 = Date.now();
-    const page = await (await desktop.window({pid: row.pid, id: row.id})).page();
+    const page = await w.page();
     const attach_ms = Date.now() - t0;
     globalThis.p = await page.newTab(${JSON.stringify(url)});
     const t1 = Date.now();

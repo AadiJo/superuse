@@ -4,7 +4,7 @@
 // remote-debugging toggle is preset, so it can arrange windows freely and never touches your own
 // browser.
 //
-//   node bench/browser-prompt.ts [background] [minimized] [covered] [otherwindow] [typing] [parallel] [idle] [restart]
+//   node bench/browser-prompt.ts [background] [minimized] [covered] [otherwindow] [typing] [parallel] [idle] [restart] [busy]
 //
 // The browser shows the prompt on the window its user activated last, for every new DevTools
 // connection. Each case stops this checkout's browser service first, so its attach opens a new
@@ -20,6 +20,8 @@
 //                shortened to 5 seconds); the same page handle must read again
 //   restart      the browser is closed and started again while a page is bound; the same page
 //                handle must read again, after one more prompt for the new browser
+//   busy         the page's script never returns, so its renderer answers nothing. The read must
+//                fail within 10 seconds and say the page is not responding
 //
 // A case passes when the page binds and reads, exactly one prompt showed and closed by itself,
 // none is left open, the real cursor did not move, the foreground ends where it started, and
@@ -37,7 +39,7 @@ import { desktopSpawnEnv, encode, POWERSHELL, ps, Sampler, timestamp, WIN_TEMP, 
 
 const EDGE = String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`;
 const PROFILE = "attach-edge";
-const CASES = ["background", "minimized", "covered", "otherwindow", "typing", "parallel", "idle", "restart"] as const;
+const CASES = ["background", "minimized", "covered", "otherwindow", "typing", "parallel", "idle", "restart", "busy"] as const;
 type Case = (typeof CASES)[number];
 const TYPED = 40; // letters the typing case sends, one every 50 ms
 const IDLE_S = 5; // the driver's session idle timeout in the idle case
@@ -45,6 +47,9 @@ const IDLE_WAIT_MS = (IDLE_S + 30 + 10) * 1000; // that timeout, one sweep perio
 // Its title shows what the field received, so the check reads the window title and no page.
 const TYPING_HTML = "<title>T:</title><textarea autofocus oninput=\"document.title='T:'+this.value\"></textarea>";
 const TYPING_URL = `file:///${WIN_TEMP.replaceAll("\\", "/")}/${PROFILE}-typing.html`;
+// Loads, shows its title, then blocks its renderer for good.
+const BUSY_HTML = "<title>busy</title><script>setTimeout(() => { for (;;) {} }, 1000)</script>";
+const BUSY_URL = `file:///${WIN_TEMP.replaceAll("\\", "/")}/${PROFILE}-busy.html`;
 
 // Window helpers for the test browser. Titles are read only from its own windows.
 const WINDOWS = String.raw`
@@ -174,7 +179,7 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
   await killEdge(); // each case arranges its own windows
   const other = name === "otherwindow" ? (await openWindow("about:blank")).win : undefined;
   // The cases that bind a page twice find its tab again by URL, so they need a page with one.
-  const url = name === "typing" || name === "idle" || name === "restart" ? TYPING_URL : "about:blank";
+  const url = name === "busy" ? BUSY_URL : name === "typing" || name === "idle" || name === "restart" ? TYPING_URL : "about:blank";
   const { pid, win } = await openWindow(url);
   let cover: Awaited<ReturnType<typeof coverScreen>> | undefined;
   // In otherwindow `win` is the window used last: minimize it without activating the other one,
@@ -213,7 +218,13 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
     const typed = windows.find((w) => w.hwnd === win.hwnd)?.title.match(/^T:([a-z]*)/)?.[1] ?? "";
     // The keys after the prompt must reach the field again: the page got its focus back.
     const tail = Array.from({ length: 5 }, (_, i) => String.fromCharCode(97 + (TYPED - 5 + i) % 26)).join("");
-    const checks = {
+    const stuck = binds[0];
+    const checks = name === "busy" ? {
+      // The window binds (the browser answers for it) and the read of its page fails, fast and plainly.
+      read_refused_as_not_responding: !stuck.ok && /not responding/.test(stuck.error ?? ""),
+      refused_within_10s: stuck.ms < 10_000,
+      none_left_open: prompts.left_open === 0,
+    } : {
       bound: binds.every((b) => b.ok),
       // A restarted browser is a new connection, so it asks once more.
       prompts_as_expected: prompts.shown === (name === "restart" ? 2 : 1),
@@ -249,6 +260,7 @@ mkdirSync(path.join(WSL_TEMP, PROFILE), { recursive: true });
 // The same switch as chrome://inspect/#remote-debugging, set before the browser starts.
 writeFileSync(path.join(WSL_TEMP, PROFILE, "Local State"), JSON.stringify({ devtools: { remote_debugging: { "user-enabled": true } } }));
 writeFileSync(path.join(WSL_TEMP, `${PROFILE}-typing.html`), TYPING_HTML);
+writeFileSync(path.join(WSL_TEMP, `${PROFILE}-busy.html`), BUSY_HTML);
 const watch = await PromptWatch.start();
 try {
   for (const name of wanted) {

@@ -149,7 +149,7 @@ export type Session = Awaited<ReturnType<typeof session>>;
  *  the user's. `windowTitle` picks the browser's windows, as the checks' --title does. */
 export async function closeTestTabs(windowTitle: string, marker: string): Promise<number> {
   let closed = 0;
-  await using c = await McpClient.start([EXE, "mcp"], { env: { DO_NOT_TRACK: "1", WSLENV: "DO_NOT_TRACK" } });
+  await using c = await McpClient.start([EXE, "mcp"], { env: { ...(await desktopSpawnEnv()), DO_NOT_TRACK: "1", WSLENV: "DO_NOT_TRACK" } });
   const indent = (line: string) => line.length - line.trimStart().length;
   for (const w of (await listWindows(true)).filter((x) => x.title.includes(windowTitle) && x.cls.startsWith("Chrome_WidgetWin"))) {
     for (let i = 0; i < 5; i++) {

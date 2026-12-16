@@ -464,3 +464,39 @@ Plugin changes (`plugin/server`): `browserService()` names the pipe after the dr
 - The service is a Windows process started through WSL interop, detached from the server. Killing its `/init` stub in WSL ends it.
 - Windows keeps running the old image of the exe while a process started from that path is alive. A service started right after an update can run the previous build until the old drivers exit.
 - Installs need `--build` until a maintainer publishes a driver release with this change.
+
+## Faster calls
+
+`bench/latency.ts` times each step of a plugin call on TestPad and MenuPad. On `main`, a bind took 1.6 s and every action about 90 ms more than its work. Four causes were in the driver.
+
+### 1. `list_windows` scanned the UIA desktop root
+
+`win32::list_windows` unions `EnumWindows` with UI Automation, which reaches shell windows outside the desktop band (Start, Search, the notification center). The UIA half asked for every child of the desktop root: `FindAll(TreeScope_Children)`. On this desktop (425 top-level windows, 13 visible and titled) that one call took 1.6 to 2.1 s and returned 9 elements, none of which `EnumWindows` had missed. It hit its own 2 s deadline on most calls. A timed-out call leaves its worker running, and until that worker returns the next calls skip UIA, which is why `list_windows` read 1.2 to 2.2 s on some calls and 19 to 43 ms on others. No single window was slow: `ElementFromHandle` on each of the 37 visible top-level windows took 15 ms at most.
+
+The list now finds its UIA candidates with Win32. `FindWindowExW` walks the top-level windows of every band in 0.1 ms. A window `EnumWindows` didn't list is a candidate when it is visible, titled, not minimized and not cloaked, and each candidate goes through `ElementFromHandle` and the same acceptance rules as before (`uia::top_level_windows_from_handles`). The cloak test matters: a closed Start menu, Search window, lock screen and input host all exist as visible, titled windows that UIA reports as on-screen, and only DWM's cloak says they aren't showing.
+
+`list_windows` (the tool) takes 4 to 8 ms, against 1.9 to 2.0 s. Both builds listed the same windows in the same order in 10 of 10 paired calls (one pair differed by a window that opened between the two calls).
+
+### 2. A full process snapshot to name one process
+
+`get_window_state` and `list_windows` took a Toolhelp snapshot of every process (11 ms with 465 running) to read an exe name. `win32::process_names` asks each process for its own image name and keeps the snapshot as the fallback for a pid it can't open. A TestPad read went from 40 to 33 ms.
+
+### 3. Actions waited out the cursor glide
+
+With a fixed-duration glide, which the plugin's fast cursor sets to 80 ms, `overlay_glide_to_target` sent the move and then slept the whole duration, before every click, key press, typed text and `set_value`, even with the cursor already on the target. It now sends the move and returns. The overlay finishes the glide by itself, and the click pulse that follows leaves a move that is still landing on its point alone. Speed-based glides (`SUPERUSE_CURSOR=animated`) still wait for the cursor to arrive.
+
+### 4. Posted clicks on classic windows
+
+A single left click that isn't an activation control (a text box, a pixel click) went through `post_click_on`: a 35 ms press and a 50 ms foreground watch, both there for WebView hosts that take the foreground from a click handler. On a classic message-loop window (`uia::activate::is_classic_window`) the click now goes out back to back, as posted activations already did.
+
+### Results
+
+Raw driver calls on TestPad, 4 each, before and after: `press_key` 91 to 9 ms, `set_value` 87 to 5 ms, `click` on the text box 180 to 7 ms, pixel `click` 217 to 29 ms, `type_text` of 5 characters 165 to 73 ms, `hotkey` 210 to 124 ms, `get_window_state` 40 to 33 ms, `list_windows` 1.9 s to 5 ms.
+
+### Limits
+
+- `hotkey` keeps its 120 ms floor. The modifier hold has no proof that the target read the key (fork v4, finding 7), and a shorter hold can deliver Ctrl+S as a bare S.
+- `type_text` keeps 4 ms per character and a 40 ms pause before it reads the field back.
+- The UIA candidate path wasn't exercised with the Start menu or Search open, because opening them takes the user's focus. With them closed, every window outside `EnumWindows` on this desktop was cloaked, and the lookup accepted each of them when asked directly, so the cloak test is what keeps them out.
+- The driver starts in 0.9 s when Windows loads the exe from `\\wsl.localhost`, and in 0.2 s from a copy on the Windows disk (8 launches each). The plugin still launches it from the WSL path.
+- Installs need `--build` until a maintainer publishes a driver release with this change.

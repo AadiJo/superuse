@@ -12,6 +12,9 @@
 // SUPERUSE_DRIVER in this shell doesn't change any of this: registered clients don't inherit it, so
 // setup manages and verifies the driver they actually run. To run your own build everywhere, set
 // SUPERUSE_DRIVER in each client's server environment yourself.
+//
+// `node scripts/setup/driver.ts` exits 1 when the pin doesn't match today's sources. CI runs it on
+// main (.github/workflows/ci.yml), so a driver change that hasn't been released shows up there.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -179,4 +182,19 @@ export function buildDriver(fp: string): Check {
   const sha = sha256File(tmp) ?? "";
   installExe(tmp, { source: "build", fingerprint: fp, sha256: sha, rustc: fs.readFileSync(path.join(out, "rustc.txt"), "utf8").trim() });
   return { id, status: "ok", code: "DRIVER_BUILT", summary: "built from source and installed", evidence: [`sha256 ${sha}`, `fingerprint ${short(fp)}`] };
+}
+
+/** Null when driver/release.json pins a release built from today's sources. Otherwise the reason a
+ *  fresh scripts/install.sh fails without --build. */
+export function unreleased(): string | null {
+  const fp = fingerprint();
+  const pinned = readManifest();
+  if (pinned?.fingerprint === fp) return null;
+  return `the driver sources (fingerprint ${short(fp)}) have no release: driver/release.json pins ${pinned?.tag ?? "nothing"}. scripts/install.sh fails without --build until a maintainer runs node scripts/release-driver.ts --publish and commits driver/release.json.`;
+}
+
+if (import.meta.main) {
+  const drift = unreleased();
+  if (drift) console.error(drift);
+  process.exitCode = drift ? 1 : 0;
 }

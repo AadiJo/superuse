@@ -1066,8 +1066,29 @@ impl BrowserEngine {
         Ok(endpoint)
     }
 
-    /// List page-type CDP targets with their window geometry.
+    /// List page-type CDP targets with their window geometry. A tab that closes between the
+    /// target list and its window lookup fails that read, which happens when several sessions
+    /// work in one browser. The list is then read again, and the new one no longer names the
+    /// tab: the proof is never shrunk to the tabs that happened to answer.
     async fn window_candidates(
+        &self,
+        conn: &CdpConnection,
+    ) -> Result<Vec<CdpWindowCandidate>, BrowserRefusal> {
+        const READS: usize = 3;
+        let mut read = self.window_candidates_once(conn).await;
+        for _ in 1..READS {
+            match &read {
+                // A call that got no reply would only wait out its limit again.
+                Err(refusal) if !refusal.message.contains("timed out") => {
+                    read = self.window_candidates_once(conn).await;
+                }
+                _ => break,
+            }
+        }
+        read
+    }
+
+    async fn window_candidates_once(
         &self,
         conn: &CdpConnection,
     ) -> Result<Vec<CdpWindowCandidate>, BrowserRefusal> {

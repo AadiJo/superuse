@@ -274,6 +274,9 @@ function identityOf(indent: number, rest: string): string {
 
 // --- Desktop: windows, binding, dispatch ---
 
+/** A page call the driver refused because its binding is gone, not because of what it asked. */
+const DROPPED_BINDING = /\((browser_binding_stale|browser_consent_required)\)/;
+
 export class Desktop {
   out: RunOutput = { images: [], notes: new Set() };
   private lastActionAt = 0;
@@ -346,9 +349,25 @@ export class Desktop {
     throw new Error(`unknown window method ${method.slice(2)}`);
   }
 
+  /** Run a page method. The driver drops a page's binding when it ends an idle session, when the
+   *  browser service or the browser restarts, and when a grant expires. It then refuses the call
+   *  before sending anything, so the page is bound again and the call runs once more. */
   private async dispatchPage(name: string, args: unknown[]): Promise<unknown> {
-    const p = await this.boundPage(args[0]);
-    const [a, b, c] = args.slice(1);
+    const [hid, ...rest] = args;
+    const p = await this.boundPage(hid);
+    try {
+      return await this.pageCall(p, name, rest);
+    } catch (e) {
+      if (typeof hid !== "number" || !(e instanceof Error) || !DROPPED_BINDING.test(e.message)) throw e;
+      const again = this.rebindPage(p);
+      this.pages.set(hid, again);
+      const page = await again;
+      this.note("the browser had dropped this page's binding, so it was bound again; refs from earlier reads are stale");
+      return this.pageCall(page, name, rest);
+    }
+  }
+
+  private async pageCall(p: Page, name: string, [a, b, c]: unknown[]): Promise<unknown> {
     switch (name) {
       case "read": return p.read(pageReadOpts(a));
       case "find": return p.find(str(a, "find"), optStr(b, "find role"));
@@ -369,6 +388,34 @@ export class Desktop {
       case "screenshot": return p.screenshot();
     }
     throw new Error(`unknown page method ${name}`);
+  }
+
+  /** Bind `old`'s tab again, as a new Page. The tab is found by its URL, so a call never moves to
+   *  another page: under "browsers": "tab" a tab this session did not open must also still be the
+   *  selected one. If the browser restarted, its windows are new, and the page binds through the
+   *  same app's window with the same title, or else its front one. */
+  private async rebindPage(old: Page): Promise<Page> {
+    const opened = this.opened.has(old);
+    let win = old.win;
+    let bound = await this.browserBind(win).catch(() => undefined);
+    if (!bound) {
+      const same = (await this.listAllWindows()).filter((w) => appOf(w).key === old.win.app.key && this.approved(w));
+      const next = same.find((w) => w.title === old.win.title)
+        ?? same.reduce<DriverWindow | undefined>((x, y) => ((y.z_index ?? -1) > (x?.z_index ?? -1) ? y : x), undefined);
+      if (!next) throw new Error("the browser window this page was bound through is gone; bind a window again with desktop.window()");
+      win = this.makeWindow(next);
+      bound = await this.browserBind(win);
+    }
+    const { url } = old.info();
+    const reachable = opened || !this.tabScoped ? bound.tabs : bound.tabs.filter((t) => t.active === true);
+    const tab = reachable.find((t) => t.url === url);
+    if (!tab) throw new Error("the browser dropped this page's binding and its tab can't be found again by URL; bind a page again with w.page()");
+    const page = new Page(this, win, bound.target, tab, opened);
+    if (opened) {
+      this.opened.delete(old);
+      this.opened.add(page);
+    }
+    return page;
   }
 
   private async bindPage(hid: unknown, make: () => Promise<Page>): Promise<PageInfo> {

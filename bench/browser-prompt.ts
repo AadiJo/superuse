@@ -4,7 +4,7 @@
 // remote-debugging toggle is preset, so it can arrange windows freely and never touches your own
 // browser.
 //
-//   node bench/browser-prompt.ts [background] [minimized] [covered] [otherwindow] [typing] [parallel]
+//   node bench/browser-prompt.ts [background] [minimized] [covered] [otherwindow] [typing] [parallel] [idle] [restart]
 //
 // The browser shows the prompt on the window its user activated last, for every new DevTools
 // connection. Each case stops this checkout's browser service first, so its attach opens a new
@@ -16,6 +16,10 @@
 //                names the other. The prompt shows on the minimized one
 //   typing       the browser has the foreground and keys are being typed into a page field
 //   parallel     three sessions attach at the same moment: one prompt, three bound pages
+//   idle         the driver ends the session while a page is bound (its 5 minute idle timeout,
+//                shortened to 5 seconds); the same page handle must read again
+//   restart      the browser is closed and started again while a page is bound; the same page
+//                handle must read again, after one more prompt for the new browser
 //
 // A case passes when the page binds and reads, exactly one prompt showed and closed by itself,
 // none is left open, the real cursor did not move, the foreground ends where it started, and
@@ -33,9 +37,11 @@ import { encode, POWERSHELL, ps, Sampler, timestamp, WIN_TEMP, WSL_TEMP } from "
 
 const EDGE = String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`;
 const PROFILE = "attach-edge";
-const CASES = ["background", "minimized", "covered", "otherwindow", "typing", "parallel"] as const;
+const CASES = ["background", "minimized", "covered", "otherwindow", "typing", "parallel", "idle", "restart"] as const;
 type Case = (typeof CASES)[number];
 const TYPED = 40; // letters the typing case sends, one every 50 ms
+const IDLE_S = 5; // the driver's session idle timeout in the idle case
+const IDLE_WAIT_MS = (IDLE_S + 30 + 10) * 1000; // that timeout, one sweep period, and slack
 // Its title shows what the field received, so the check reads the window title and no page.
 const TYPING_HTML = "<title>T:</title><textarea autofocus oninput=\"document.title='T:'+this.value\"></textarea>";
 const TYPING_URL = `file:///${WIN_TEMP.replaceAll("\\", "/")}/${PROFILE}-typing.html`;
@@ -145,12 +151,14 @@ $f.Text = 'superuse cover'; $f.TopMost = $true; $f.ShowInTaskbar = $false; $f.Wi
 }
 
 /** Bind the window's page, count its tabs and read it, in one `js` call. */
-const bindCode = (pid: number, hwnd: number) => `const p = await (await desktop.window({pid: ${pid}, id: ${hwnd}})).page();
+const bindCode = (pid: number, hwnd: number) => `globalThis.p = await (await desktop.window({pid: ${pid}, id: ${hwnd}})).page();
 return JSON.stringify({ tabs: (await p.tabs()).length, read: (await p.read()).length });`;
+/** Read through the page handle the bind left, after the binding under it was dropped. */
+const READ_AGAIN = "return JSON.stringify({ tabs: 1, read: (await p.read()).length });";
 
-async function bind(s: Session, pid: number, hwnd: number) {
+async function bind(s: Session, code: string) {
   const before = driverCalls(s.trace).length;
-  const { result, ms } = await s.client.call("js", { code: bindCode(pid, hwnd) }, 120_000);
+  const { result, ms } = await s.client.call("js", { code }, 120_000);
   const text = textOf(result);
   const bound = result.isError ? undefined : JSON.parse(text) as { tabs: number; read: number };
   const attach = driverCalls(s.trace).slice(before).filter((c) => c.driver === "browser_prepare");
@@ -163,7 +171,9 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
   const home = await foreground(); // the window the user is in
   await killEdge(); // each case arranges its own windows
   const other = name === "otherwindow" ? (await openWindow("about:blank")).win : undefined;
-  const { pid, win } = await openWindow(name === "typing" ? TYPING_URL : "about:blank");
+  // The cases that bind a page twice find its tab again by URL, so they need a page with one.
+  const url = name === "typing" || name === "idle" || name === "restart" ? TYPING_URL : "about:blank";
+  const { pid, win } = await openWindow(url);
   let cover: ReturnType<typeof coverScreen> | undefined;
   // In otherwindow `win` is the window used last: minimize it without activating the other one,
   // and attach through that other one.
@@ -175,13 +185,22 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
 
   const minimizedBefore = (await edgeWindows(pid)).filter((w) => w.minimized).map((w) => w.hwnd);
   await services(true);
-  const sessions = await Promise.all((name === "parallel" ? ["a", "b", "c"] : ["a"]).map((s) => session(`${name}-${s}`, "msedge")));
+  const vars = name === "idle" ? { CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS: String(IDLE_S) } : {};
+  const sessions = await Promise.all((name === "parallel" ? ["a", "b", "c"] : ["a"]).map((s) => session(`${name}-${s}`, "msedge", vars)));
   const sampler = await Sampler.start(20);
   const mark = watch.mark();
   try {
     const typing = name === "typing" ? ps(WINDOWS + `[SuperuseB]::Type(${pid}, ${TYPED}, 50)`) : undefined;
     if (typing) await sleep(700); // the attach lands while keys are going in
-    const binds = await Promise.all(sessions.map((s) => bind(s, pid, attachTo)));
+    const binds = await Promise.all(sessions.map((s) => bind(s, bindCode(pid, attachTo))));
+    if (name === "idle") await sleep(IDLE_WAIT_MS);
+    if (name === "restart") {
+      await killEdge();
+      await openWindow(url);
+      await activate(home);
+      await sleep(500);
+    }
+    if (name === "idle" || name === "restart") binds.push(await bind(sessions[0], READ_AGAIN));
     const [sent = 0, skipped = 0] = (await typing)?.trim().split(" ").map(Number) ?? [];
     await sleep(500); // a prompt that opened at the very end still gets seen
     sampler.stop();
@@ -194,7 +213,8 @@ async function run(name: Case, watch: PromptWatch): Promise<Result> {
     const tail = Array.from({ length: 5 }, (_, i) => String.fromCharCode(97 + (TYPED - 5 + i) % 26)).join("");
     const checks = {
       bound: binds.every((b) => b.ok),
-      one_prompt: prompts.shown === 1,
+      // A restarted browser is a new connection, so it asks once more.
+      prompts_as_expected: prompts.shown === (name === "restart" ? 2 : 1),
       none_left_open: prompts.left_open === 0,
       cursor_still: disturbance.cursor_max_displacement_px === 0,
       foreground_back: disturbance.foreground_restored === true,

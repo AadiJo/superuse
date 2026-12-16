@@ -490,15 +490,16 @@ Other fixes in the same change:
 - `window_candidates` asks for every tab's window at once and reads bounds once per window, and reads the list again when a tab closes during the read (two of three parallel soak cycles failed on that on `main`).
 - `apply_page_occlusion` tested every laid-out node against every node in the viewport, DOM walk first. It now finds the positioned, painted boxes once. A read of a page with 2,600 elements went from 740 to 950 ms down to 330 to 520 ms.
 - `CUA_LOG=browser.cdp=trace` prints every DevTools call with its time, and `browser.consent=debug` the handler's presses.
+- The plugin's shared browser service now lives 8 hours after its last session, not 10 minutes. Idle, it holds 42 MB and uses no CPU.
 
 Results, on the user's Helium unless noted:
 
 | | `main` | this change |
 | --- | --- | --- |
 | Soak (`bench/browser-attach.ts --soak`) | 9 cycles: 0 attach failures, 2 cycles failed in page calls | 36 cycles, 60 attaches: 0 failures, 24 prompts, 0 needed a person |
-| `w.page()` when the browser asks, median | 2509 ms | 1029 ms |
-| `w.page()` when it does not | 1955 ms | 91 ms |
-| Prompt on screen, median | 533 ms | 621 ms |
+| `w.page()` when the browser asks, median | 2509 ms | 1042 ms |
+| `w.page()` when it does not | 1955 ms | 99 ms |
+| Prompt on screen, median | 533 ms | 627 ms |
 | Edge: prompt on a window the attach did not name | fails after 4.3 s, prompt left open | 118 ms |
 | Edge: attach, window behind / minimized / covered | 549 / 599 / 543 ms | 83 / 144 / 85 ms |
 | Edge: page handle after an idle session or a browser restart | fails | reads again, 30 ms / 1.9 s |

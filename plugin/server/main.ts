@@ -183,9 +183,14 @@ async function handle(msg: Message) {
   }
 }
 
+/** The message on a line, or undefined when it isn't JSON. */
+function parse(line: string): Message | undefined {
+  try { return JSON.parse(line) as Message; } catch { return undefined; }
+}
+
 function receive(line: string) {
-  let msg: Message;
-  try { msg = JSON.parse(line) as Message; } catch { return; }
+  const msg = parse(line);
+  if (!msg) return;
   if (msg.method === undefined && msg.id !== undefined) { // a reply to one of our requests
     const done = outstanding.get(String(msg.id));
     outstanding.delete(String(msg.id));
@@ -198,7 +203,8 @@ function receive(line: string) {
 
 if (process.argv.includes("--handoff")) {
   const [initialize, pending] = fs.readFileSync(3, "utf8").split("\n");
-  if (initialize) meet(JSON.parse(initialize) as Message);
+  const hello = parse(initialize); // run.sh doesn't check that a message is whole JSON
+  if (hello) meet(hello);
   receive(pending);
 }
 

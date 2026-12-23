@@ -11,7 +11,10 @@
 //              message Claude Code or Codex sends at startup starts Node in a thread that never uses it
 //   first call the call that starts Node is lost, altered or answered twice; so are messages right
 //              behind it; the client's name or its ability to show prompts is forgotten on the way
-//   startup    a broken install looks healthy until the first call
+//   startup    a broken install (no Node, one too old, no dependencies, a cut-off handshake.txt) looks
+//              healthy until the first call, or fails without saying what to do
+//   waiting    Node or the dependencies go away while a session waits (npm ci empties node_modules
+//              during an update), and its first call ends the session instead of failing until they're back
 // How sessions can leak into each other, checked with several running at once:
 //   variables  one session reads another's, or js_reset in one clears another
 //   queue      a slow, stuck or looping call in one session delays, times out or cancels another's
@@ -21,7 +24,7 @@
 //   exit       a client that exits or crashes mid-call leaves its server or driver, or ends another's
 
 import { spawn } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -65,20 +68,30 @@ const HANDSHAKES = {
   ],
 };
 const HANDSHAKE_REPLIES = 4;
+const callLine = (id: number, code: string) => JSON.stringify({ method: "tools/call", params: { name: "js", arguments: { code } }, jsonrpc: "2.0", id });
+/** The same call in each client's key order. */
+const CALLS = {
+  "Claude Code": callLine,
+  Codex: (id: number, code: string) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "js", arguments: { code } } }),
+};
 
 /** A connection that writes exact lines, for what McpClient would format its own way. */
 function raw(argv: string[], env: NodeJS.ProcessEnv = {}) {
   const [command, ...args] = argv;
   const proc = spawn(command, args, { env: { ...process.env, ...base, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+  proc.stdin.on("error", () => {}); // the server may already have exited
   const replies: Message[] = [];
   createInterface({ input: proc.stdout }).on("line", (l) => replies.push(JSON.parse(l) as Message));
-  const exited = new Promise<void>((r) => proc.on("exit", () => r()));
+  let gone = false;
+  const exited = new Promise<void>((r) => proc.on("close", () => { gone = true; r(); })); // "close": its last output has been read
   return {
     pid: proc.pid!,
     write: (...lines: string[]) => proc.stdin.write(lines.map((l) => `${l}\n`).join("")),
-    /** All replies so far, once there are `n` (or 30 s have passed). */
+    /** Write `text` as it is and close the pipe. */
+    async end(text: string) { proc.stdin.end(text); await exited; return replies; },
+    /** All replies so far, once there are `n`, the server is gone or 30 s have passed. */
     async replies(n: number) {
-      for (const until = Date.now() + 30_000; replies.length < n && Date.now() < until;) await sleep(20);
+      for (const until = Date.now() + 30_000; replies.length < n && !gone && Date.now() < until;) await sleep(20);
       return replies;
     },
     async [Symbol.asyncDispose]() { proc.stdin.end(); await exited; },
@@ -90,7 +103,6 @@ async function js(c: McpClient, code: string) {
   const { result, ms } = await c.call("js", { code }, 60_000);
   return { text: textOf(result), error: !!result.isError, ms: Math.round(ms) };
 }
-const callLine = (id: number, code: string) => JSON.stringify({ method: "tools/call", params: { name: "js", arguments: { code } }, jsonrpc: "2.0", id });
 const textIn = (m: Message | undefined) => textOf((m?.result ?? {}) as ToolResult);
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -112,6 +124,27 @@ for (const [client, lines] of Object.entries(HANDSHAKES)) {
   check(`handshake: ${client} gets from the launcher what the server would answer`, got.length === HANDSHAKE_REPLIES && want.length === HANDSHAKE_REPLIES && !differ.length, `${got.length} replies, ${want.length} expected; differing ids: ${differ.join(", ") || "none"}`);
   const tree = processTree(launcher.pid);
   check(`handshake: ${client} connected and idle runs no Node`, tree.length === 1 && !isNodeServer(launcher.pid), `${tree.length} process(es), Node: ${isNodeServer(launcher.pid)}`);
+}
+
+{
+  // Messages neither client sends today. The launcher must leave what it can't be sure of to the server.
+  const nested = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"experimental":{"x":{"protocolVersion":"1999-01-01"}}},"protocolVersion":"2025-06-18","clientInfo":{"name":"x"}}}`;
+  await using launcher = raw([LAUNCHER]);
+  await using server = raw([process.execPath, MAIN]);
+  for (const c of [launcher, server]) c.write(nested);
+  const [got, want] = [await launcher.replies(1), await server.replies(1)];
+  check("handshake: a protocolVersion nested elsewhere isn't taken for the client's", isDeepStrictEqual(got, want), JSON.stringify(got[0]?.result).slice(0, 120));
+
+  // The launcher leaves the first to the server, which ignores it, and answers the second.
+  for (const [junk, replies] of [[" trailing", 1], [" {trailing}", 2]] as const) {
+    await using c = raw([LAUNCHER]);
+    c.write(HANDSHAKES.Codex[1] + junk, callLine(5, "return 'alive'"));
+    const last = (await c.replies(replies)).at(-1);
+    check(`handshake: an initialize with "${junk}" behind it doesn't break the next call`, last?.id === 5 && textIn(last) === "alive", JSON.stringify(last)?.slice(0, 200) ?? "no answer");
+  }
+
+  const last = await raw([LAUNCHER]).end(`{"method":"ping","jsonrpc":"2.0","id":9}`);
+  check("handshake: a last message without a newline is answered", last.length === 1 && last[0].id === 9, JSON.stringify(last));
 }
 
 // --- first call ----------------------------------------------------------------------------------
@@ -136,7 +169,14 @@ for (const [client, lines] of Object.entries(HANDSHAKES)) {
     const byId = (id: number) => replies.filter((r) => r.id === id);
     check(`first call: ${size} code arrives unchanged and is answered once`, byId(10).length === 1 && textIn(byId(10)[0]) === expected[i], `${textIn(byId(10)[0])}, expected ${expected[i]}; ${byId(10).length} answer(s)`);
     check(`first call: messages behind the ${size} one are answered too`, byId(11).length === 1 && textIn(byId(11)[0]) === expected[i].split(":")[0] && byId(1).length === 1, `ids answered: ${replies.map((r) => r.id).join(", ")}`);
-    if (i) continue;
+    if (i) {
+      // The shell exports a variable again if it came in exported, and one variable holds at most 128 KB.
+      const shadow = Object.fromEntries(["line", "call", "initialize", "id", "answer", "problem"].map((name) => [name, "x"]));
+      await using d = raw([LAUNCHER], shadow);
+      d.write(initialize, callLine(10, `const s = ${JSON.stringify(long)}; ${digest}`));
+      check("first call: long code survives a client environment that uses the launcher's variable names", textIn((await d.replies(2))[1]) === expected[1], textIn((await d.replies(2))[1]));
+      continue;
+    }
     c.write(callLine(12, "return (await desktop.windows()).length"));
     await c.replies(6);
     const label = readFileSync(log, "utf8").match(/"session":"([^"]+)"/)?.[1];
@@ -148,13 +188,49 @@ for (const [client, lines] of Object.entries(HANDSHAKES)) {
 
 {
   // A plugin folder as `git clone` leaves it, before scripts/install.sh.
-  const plugin = path.join(work, "plugin");
+  const plugin = path.join(work, "plugin"), copy = path.join(plugin, "server/run.sh"), deps = path.join(plugin, "server/node_modules");
   cpSync(path.join(REPO, "plugin"), plugin, { recursive: true, filter: (f) => !/node_modules|plugin\/driver/.test(f) });
-  const start = (argv: string, env: NodeJS.ProcessEnv) => McpClient.start([argv], { env: { ...base, ...env } }).then(async (c) => { await c.close(); return "started"; }, (e: Error) => e.message);
-  const noDeps = await start(path.join(plugin, "server/run.sh"), {});
-  check("startup: missing dependencies fail at connect, not at the first call", noDeps.includes("install.sh"), noDeps);
-  const noNode = await start(LAUNCHER, { SUPERUSE_NODE: "/nonexistent/node" });
-  check("startup: a missing Node fails at connect, not at the first call", noNode.includes("no Node at"), noNode);
+  /** Connecting has to fail, and say to run install.sh. */
+  const refuses = async (name: string, argv: string, env: NodeJS.ProcessEnv = {}) => {
+    const said = await McpClient.start([argv], { env: { ...base, ...env } }).then(async (c) => { await c.close(); return "it connected"; }, (e: Error) => e.message);
+    check(`startup: ${name} fails at connect and names install.sh`, said.includes("superuse: ") && said.includes("install.sh"), said);
+  };
+  await refuses("missing dependencies", copy);
+  cpSync(path.join(REPO, "plugin/server/node_modules"), deps, { recursive: true });
+
+  await refuses("a missing Node", LAUNCHER, { SUPERUSE_NODE: "/nonexistent/node" });
+  const old = path.join(work, "old-node"), damaged = path.join(work, "damaged-node");
+  writeFileSync(old, `#!/bin/sh\nexec '${process.execPath}' -e 'Object.defineProperty(process.versions, "node", { value: "22.1.0" }); eval(process.argv[1])' "$2"\n`, { mode: 0o755 });
+  writeFileSync(damaged, "not a program", { mode: 0o755 });
+  await refuses("a recorded Node that is too old", LAUNCHER, { SUPERUSE_NODE: old });
+  await refuses("a recorded Node that can't run", LAUNCHER, { SUPERUSE_NODE: damaged });
+
+  const handshake = path.join(plugin, "server/handshake.txt"), whole = readFileSync(handshake, "utf8");
+  for (const [name, text] of [["an empty handshake.txt", ""], ["a handshake.txt without its second line", whole.slice(0, whole.indexOf("\n") + 1)], ["a cut-off handshake.txt", whole.slice(0, -40)]]) {
+    writeFileSync(handshake, text);
+    await refuses(name, copy);
+  }
+  writeFileSync(handshake, whole);
+
+  // Each part of the install goes away while a session waits, and comes back.
+  const node = path.join(work, "node");
+  symlinkSync(process.execPath, node);
+  const lock = path.join(deps, ".package-lock.json"); // npm writes it last, so without it an install is unfinished
+  for (const [client, call] of Object.entries(CALLS)) {
+    for (const [what, file] of [["Node", node], ["node_modules", deps], ["half of node_modules", lock]]) {
+      await using c = raw([copy], { SUPERUSE_NODE: node });
+      c.write(...HANDSHAKES[client as keyof typeof HANDSHAKES]);
+      await c.replies(HANDSHAKE_REPLIES);
+      renameSync(file, `${file}.away`);
+      c.write(call(20, "return 'too early'"));
+      const refused = (await c.replies(5))[4];
+      renameSync(`${file}.away`, file);
+      if (alive(c.pid)) c.write(call(21, "return 'back'"));
+      const back = alive(c.pid) ? (await c.replies(6))[5] : undefined;
+      const said = (refused?.error as { message?: string } | undefined)?.message ?? "no answer";
+      check(`waiting: ${client} without ${what} gets an error naming install.sh, and the next call works`, refused?.id === 20 && said.includes(path.join(work, "scripts/install.sh")) && back?.id === 21 && textIn(back) === "back", `${said}; then ${back ? textIn(back) : "the server was gone"}`);
+    }
+  }
 }
 
 // --- sessions side by side -----------------------------------------------------------------------

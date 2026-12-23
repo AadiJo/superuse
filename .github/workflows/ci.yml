@@ -21,6 +21,7 @@ jobs:
         working-directory: plugin/server
       - run: npm run typecheck
         working-directory: plugin/server
+      - run: node plugin/server/handshake.ts --check
 
   # scripts/install.sh downloads the driver release that driver/release.json pins, and only when
   # that release was built from the checked-out driver sources. When main's sources have no such

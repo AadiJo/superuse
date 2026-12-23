@@ -157,7 +157,7 @@ function registeredCommands(env: NodeJS.ProcessEnv): Record<"claude" | "codex", 
   };
 }
 
-const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "driver", "release.json"), "utf8")) as { sha256: string; tag: string; fingerprint: string };
+const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "driver", "release.json"), "utf8")) as { repo: string; sha256: string; tag: string; fingerprint: string };
 const sources = fingerprint(REPO);
 /** Whether the pinned release was built from this checkout's driver sources, so installs can download it. */
 const released = manifest.fingerprint === sources;
@@ -241,7 +241,10 @@ if (released) {
   const old = Buffer.from("an older driver build");
   fs.writeFileSync(exeA, old);
   fs.writeFileSync(recordA, JSON.stringify({ source: "release", fingerprint: "0".repeat(64), sha256: createHash("sha256").update(old).digest("hex"), tag: "driver-old" }));
-  const r = setup("auth", cloneA, "install", userEnv(homeA, { noAuth: true }));
+  // The real release is public. GitHub answers a signed-out request for a private repo as it does for one that doesn't exist.
+  const hidden = path.join(RUN, "private-release.json");
+  fs.writeFileSync(hidden, JSON.stringify({ ...manifest, repo: `${manifest.repo}-private-check` }));
+  const r = setup("auth", cloneA, "install", { ...userEnv(homeA, { noAuth: true }), SUPERUSE_RELEASE_MANIFEST: hidden });
   const authCheck = r.report.checks.find((c) => c.code === "DRIVER_AUTH");
   check("auth: private release without login asks for gh auth login", r.code === 2 && !!authCheck && authCheck.summary.includes("gh isn't signed in"), r.summary);
   check("auth: no build, old driver kept", !r.ran(/build\.sh/) && !fs.existsSync(path.join(cloneA, "tools")) && fs.readFileSync(exeA).equals(old), r.summary);

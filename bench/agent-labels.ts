@@ -10,12 +10,12 @@
 // itself. Writes bench/out/agent-labels-<time>/ with labels.png (both cursors, just after the
 // clicks), later frames as the badges fade, and result.json with the labels each server should show.
 
-import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { McpClient, textOf } from "./mcp-client.ts";
+import { agentNumber } from "./proc.ts";
 import { start } from "./tasks.ts";
 import { listWindows, ps, timestamp, WIN_TEMP, WSL_TEMP, type Win } from "./win.ts";
 
@@ -105,20 +105,10 @@ try {
     // Bind each window first, so the drivers are up (and their numbers claimed) before the timed part.
     await Promise.all(clients.map((c, i) => js(c, `globalThis.w = await desktop.window({title: "${titles[i]}"}); globalThis.ed = await w.find("Text editor"); return w.title`)));
 
-    // run.sh execs Node, so each server is a child of this process. Its label ends in the number
-    // of the slot socket it listens on (plugin/server/agent-label.ts), found through /proc.
-    const pids = execFileSync("ps", ["--ppid", String(process.pid), "-o", "pid=,args="], { encoding: "utf8" })
-      .split("\n").filter((l) => l.includes("main.ts")).map((l) => l.trim().split(/\s+/)[0]);
-    const slotOf = new Map(readFileSync("/proc/net/unix", "utf8").split("\n").flatMap((l) => {
-      const m = l.match(/ (\d+) @superuse-agent-\d+-(\d+)$/); // inode, then the socket name
-      return m ? [[m[1], m[2]] as const] : [];
-    }));
-    const numbers = pids.flatMap((pid) => readdirSync(`/proc/${pid}/fd`)
-      .map((fd) => { try { return readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { return ""; } })
-      .map((link) => slotOf.get(link.match(/^socket:\[(\d+)\]$/)?.[1] ?? "")).find(Boolean) ?? []);
-    // Three servers, two of them active: exactly two numbers, and they differ.
-    if (pids.length !== 3 || numbers.length !== 2 || numbers[0] === numbers[1]) {
-      throw new Error(`expected 3 servers holding 2 distinct numbers, got ${pids.length} servers holding ${JSON.stringify(numbers)}`);
+    // Only the two sessions that used the desktop hold a number, and the numbers differ.
+    const numbers = clients.map((c) => agentNumber(c.pid));
+    if (numbers.includes(undefined) || numbers[0] === numbers[1] || agentNumber(idle.pid) !== undefined) {
+      throw new Error(`expected 2 distinct numbers and an idle session without one, got ${JSON.stringify(numbers)} and ${agentNumber(idle.pid)}`);
     }
     const expected = numbers.map((n) => `superuse-bench ${n}`);
 

@@ -124,6 +124,17 @@ export class McpClient {
     return { result, ms: performance.now() - t0 };
   }
 
+  /** The server's process. The launcher becomes the Node server without changing it. */
+  get pid(): number {
+    return this.proc.pid!;
+  }
+
+  /** Cut both pipes at once, as the kernel does for a client that crashed. */
+  drop() {
+    this.proc.stdin.destroy();
+    this.proc.stdout.destroy();
+  }
+
   /** Close the server's stdin and wait for it to exit; kill it after 10 s. */
   async close(): Promise<void> {
     if (this.proc.exitCode !== null || this.proc.signalCode !== null) return;

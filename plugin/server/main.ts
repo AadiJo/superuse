@@ -2,6 +2,12 @@
 //
 //   plugin/server/run.sh                (picks Node 24+, then runs this file; TypeScript runs through type stripping)
 //
+// Every client session has a process of its own. It starts as run.sh, a small shell that answers the
+// handshake, and becomes this server on the first tool call. With --handoff, file descriptor 3 then
+// holds two lines: the `initialize` message run.sh already answered (empty if there was none), and
+// the message it left for this server. Without it, this file is a complete MCP server by itself.
+// An update can replace this file while an older run.sh waits, so keep reading those two lines.
+//
 // Tools: `js` runs model-written JavaScript against the `desktop` API (sandbox.ts, desktop.ts);
 // `js_reset` clears its variables. Approvals for apps and foreground input are asked through MCP
 // elicitation when the client supports it (policy.ts). research/08-experiments.md explains the
@@ -16,12 +22,14 @@
 //                           running server holds, e.g. "Claude Code 2" (agent-label.ts)
 //      SUPERUSE_ANCHOR      for checks: a desktop session task of their own (desktop-session.ts)
 
+import fs from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { agentLabel } from "./agent-label.ts";
 import { browserService, Driver, trace, type CursorMode } from "./driver.ts";
 import { Desktop } from "./desktop.ts";
+import { SERVER, TOOLS } from "./handshake.ts";
 import { Policy, type Ask } from "./policy.ts";
 import { Sandbox } from "./sandbox.ts";
 import { VERSION } from "./version.ts";
@@ -32,54 +40,6 @@ const DRIVER = process.env.SUPERUSE_DRIVER ?? path.join(here, "..", "driver", "s
 const CURSOR = (process.env.SUPERUSE_CURSOR ?? "fast") as CursorMode;
 
 let clientInfo: { name?: unknown; title?: unknown } = {}; // from the client's initialize, for its cursor label
-
-const API = `Control Windows apps with JavaScript. The code runs in an async function with a persistent \`desktop\` object; top-level let/const persist between calls. Return a value or call log(...) to see output.
-
-desktop.windows(filter?)            -> approved windows as {id, pid, app, title, minimized?}; other apps as {app, approved: false}
-desktop.window("TestPad" | {pid,id,title,app}) -> Window  (binding an app that isn't approved asks the user)
-desktop.open("Calculator" | "C:\\\\path\\\\app.exe") -> Window  (launch in the background)
-
-w.state({query?, diff?, max?, screenshot?}) -> string  accessibility tree; rows tagged [N] are actionable; query "a|b" matches either; diff lists rows added (+), changed (~) and removed (-) since the last state()
-w.find("Save", role?)                        -> N | null  best match by element name (exact first); role like "Button"
-w.click(N | [x, y], {double?, right?})       element N from state() or find(), or pixels in the latest screenshot; a list item is selected, {double: true} opens it
-w.setValue(N, "text")                        set a text box value directly (fastest way to enter text)
-w.select(N, "Pro")                           choose an option in combo box N (verified)
-w.type("text", N?)                           type at the focus, or into element N
-w.key("enter" | "ctrl+s" | "alt+f4")         keys go to this window
-w.drag([x1, y1], [x2, y2])                   pixels in the latest screenshot
-w.menu("File > Save As...")                  invoke a menu item by its labels (background; some apps need {foreground: true})
-w.waitFor("text", ms?)                       wait until text shows up in the tree; returns matching rows
-w.screenshot()                               attach an image of the window
-
-Web pages in Chrome, Edge, Helium and other Chromium browsers, over the browser's DevTools (background, keys included). Inside a tab use a Page: w.click/type/key don't reach a page in the background.
-w.page(tabText?) -> Page               the selected tab, or the tab whose title or URL contains tabText
-                                       (under "browsers": "tab", only the selected tab and tabs you opened)
-p.newTab(url) -> Page                  open your own background tab; leaves the user's tabs alone
-p.read({query?, screenshot?}) -> string  page outline, then actionable refs like [p3:12]
-p.find("Next", role?) -> ref | null    best match by name, like w.find; role like "button"
-p.click(ref | [x, y])   p.type(ref, "text", {replace?})   p.key("Enter" | "ctrl+a")   p.select(ref, "Pro")
-p.go(url)   p.tabs()   p.waitFor("text", ms?)   p.screenshot() (selected tab only)   p.close()  (tabs you opened)
-A ref stays valid across reads and calls while its element is on the page. Open URLs with p.go() or p.newTab(), not the address bar. Work in a tab you opened, unless the user asked about a page they have open.
-
-Input goes to the target window in the background: the user's mouse and focus are not touched. Minimized windows work too (screenshots and pixel clicks don't); leave them minimized.
-If an action is refused in the background, click/type/key/drag/menu accept {foreground: true}, which briefly takes focus and the real cursor; the user may be asked first. Use it only when setValue/select can't do the job.
-Don't sleep: state(), find() and waitFor() already wait for the UI to settle after actions.
-An element keeps its number across reads of its window, in later calls too. A number whose element has left the window is refused; read state() again and use the numbers it shows.
-If an action opens a dialog, the result notes the new window; bind it with desktop.window({pid: w.pid, title: "..."}).
-Terminals, password managers and security prompts are off limits. Never type secrets you see on screen into other apps.
-
-Work in few calls: batch several actions and the verifying read into one call. A call is cut off after 90 s: split longer waits and loops. Example:
-  const w = await desktop.window("TestPad");
-  const ed = await w.find("Text editor");
-  await w.setValue(ed, "alpha\\r\\nbeta"); await w.key("ctrl+s");
-  return (await w.state({query: "Text editor"})).split("\\n")[0];  // header shows the title; a leading * means unsaved`;
-
-const TOOLS = [
-  { name: "js", description: API, inputSchema: { type: "object", properties: { code: { type: "string", description: "JavaScript to run" } }, required: ["code"] } },
-  { name: "js_reset", description: "Reset the JavaScript context (clears variables).", inputSchema: { type: "object", properties: {} } },
-];
-
-const INSTRUCTIONS = "Windows desktop computer use through one `js` tool: native apps, and web pages in the user's open Chrome, Edge or Helium (w.page(), which attaches to the running browser without a prompt). Batch actions and checks into few calls; input runs in the background without taking the user's mouse.";
 
 /** What the model should do about a failure the engine words tersely, or "". */
 function jsHint(error: string, calls: number): string {
@@ -185,15 +145,21 @@ async function runJs(code: string) {
   };
 }
 
+/** Remember who the client is and whether it can show prompts, from its `initialize`. */
+function meet(msg: Message) {
+  const caps = (msg.params?.capabilities ?? {}) as { elicitation?: unknown };
+  clientCanElicit = !!caps.elicitation;
+  clientInfo = (msg.params?.clientInfo ?? {}) as typeof clientInfo;
+}
+
+// run.sh answers these too, from handshake.txt: initialize, tools/list, ping and server/discover.
 async function handle(msg: Message) {
   const reply = (result: object) => send({ jsonrpc: "2.0", id: msg.id, result });
   switch (msg.method) {
     case "initialize": {
-      const caps = (msg.params?.capabilities ?? {}) as { elicitation?: unknown };
-      clientCanElicit = !!caps.elicitation;
-      clientInfo = (msg.params?.clientInfo ?? {}) as typeof clientInfo;
+      meet(msg);
       const version = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "2025-06-18";
-      return reply({ protocolVersion: version, capabilities: { tools: {} }, serverInfo: { name: "superuse", version: VERSION }, instructions: INSTRUCTIONS });
+      return reply({ protocolVersion: version, serverInfo: { name: "superuse", version: VERSION }, ...SERVER });
     }
     case "tools/list":
       return reply({ tools: TOOLS });
@@ -217,7 +183,7 @@ async function handle(msg: Message) {
   }
 }
 
-createInterface({ input: process.stdin }).on("line", (line) => {
+function receive(line: string) {
   let msg: Message;
   try { msg = JSON.parse(line) as Message; } catch { return; }
   if (msg.method === undefined && msg.id !== undefined) { // a reply to one of our requests
@@ -228,7 +194,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (msg.id === undefined) return; // notifications
   handle(msg).catch((e) => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } }));
-}).on("close", () => {
+}
+
+if (process.argv.includes("--handoff")) {
+  const [initialize, pending] = fs.readFileSync(3, "utf8").split("\n");
+  if (initialize) meet(JSON.parse(initialize) as Message);
+  receive(pending);
+}
+
+createInterface({ input: process.stdin }).on("line", receive).on("close", () => {
   // The client closed stdin: it has exited or crashed, and nothing can be answered any more. A
   // running driver or js call would keep this process alive, still acting on the desktop. Exiting
   // closes the driver's stdin, which ends the driver.
